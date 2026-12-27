@@ -20,6 +20,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   desktop:
     name: ${{ matrix.name }}
@@ -855,6 +859,8 @@ jobs:
     timeout-minutes: 60
     env:
       HOMEBREW_NO_AUTO_UPDATE: 1
+      HOMEBREW_NO_INSTALL_CLEANUP: 1
+      HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: 1
       IPHONEOS_DEPLOYMENT_TARGET: "16.0"
     steps:
       - uses: actions/checkout@v7
@@ -914,9 +920,23 @@ jobs:
           workspaces: ./src-tauri -> target
       - name: Ensure iOS CLI dependencies
         run: |
-          for pkg in xcodegen libimobiledevice cocoapods; do
-            brew list "$pkg" >/dev/null 2>&1 || brew install "$pkg"
-          done
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            tmp_xg="$(mktemp -d)"
+            if curl -fsSL "https://github.com/yonaskolb/XcodeGen/releases/latest/download/xcodegen.zip" -o "$tmp_xg/xcodegen.zip"; then
+              unzip -q "$tmp_xg/xcodegen.zip" -d "$tmp_xg"
+              sudo install -m 0755 "$tmp_xg/xcodegen/bin/xcodegen" /usr/local/bin/xcodegen
+              if [ -d "$tmp_xg/xcodegen/share/xcodegen" ]; then
+                sudo mkdir -p /usr/local/share
+                sudo rm -rf /usr/local/share/xcodegen
+                sudo cp -R "$tmp_xg/xcodegen/share/xcodegen" /usr/local/share/xcodegen
+              fi
+            else
+              brew install xcodegen
+            fi
+            rm -rf "$tmp_xg"
+          fi
+          xcodegen --version
+          command -v pod >/dev/null 2>&1 || brew install cocoapods
       - run: npm ci
       - name: Build unsigned iOS IPA
         env:
