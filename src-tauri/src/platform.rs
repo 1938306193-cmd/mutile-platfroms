@@ -4709,7 +4709,7 @@ pub async fn read_linux_cookie_specs(
         None => None,
         Some(dt) => match unix_secs_i64_to_ms(dt.unix_timestamp()) {
           Some(exp_ms) if exp_ms > now => {
-            Some(((exp_ms - now) / 1000).clamp(1, 365 * 24 * 3600))
+            Some(((exp_ms - now) / 1000).clamp(1, 365 * 24 * 3600) as i64)
           }
           _ => continue,
         },

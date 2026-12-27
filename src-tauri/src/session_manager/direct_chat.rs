@@ -648,7 +648,7 @@ impl SessionManager {
       }
       return Ok(String::new());
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
       self.read_protocol_cookie_header_for_key(app, key).await
     }
