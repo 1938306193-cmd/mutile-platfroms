@@ -3677,7 +3677,7 @@ pub async fn read_macos_cookie_specs_for_hosts(
   res?
 }
 
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(desktop)]
 pub async fn write_cookie_clipboard(app: &tauri::AppHandle, header: String) -> Result<(), String> {
   #[cfg(target_os = "macos")]
   use arboard::SetExtApple;
@@ -3691,7 +3691,9 @@ pub async fn write_cookie_clipboard(app: &tauri::AppHandle, header: String) -> R
   app
     .run_on_main_thread(move || {
       let result = arboard::Clipboard::new().and_then(|mut clipboard| {
-        let text = clipboard.set().exclude_from_history();
+        let text = clipboard.set();
+        #[cfg(any(target_os = "macos", windows))]
+        let text = text.exclude_from_history();
         #[cfg(windows)]
         let text = text.exclude_from_cloud().exclude_from_monitoring();
         text.text(header)
