@@ -2904,9 +2904,20 @@ impl SessionManager {
             platform::with_windows_account_proxy(build(), proxy.as_ref(), &app.config().identifier)
           }).await?;
           #[cfg(not(windows))]
-          let temp_wv = window
-            .add_child(build(), position, size)
-            .map_err(|_| "无法创建 Cookie 导入视图，请重试".to_string())?;
+          let temp_wv = {
+            let mut b = build();
+            #[cfg(target_os = "linux")]
+            if let Some(ref upstream) = proxy {
+              if let Ok(local_http) = crate::proxy_bridge::resolve_local_http_proxy(upstream) {
+                b = b.proxy_url(local_http);
+              }
+            }
+            #[cfg(not(target_os = "linux"))]
+            let _ = &proxy;
+            window
+              .add_child(b, position, size)
+              .map_err(|_| "无法创建 Cookie 导入视图，请重试".to_string())?
+          };
           let _ = temp_wv.hide();
           (temp_wv, true)
         }

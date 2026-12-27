@@ -30,7 +30,7 @@ jobs:
       matrix:
         include:
           - name: macOS
-            runner: macos-14
+            runner: macos-26
             targets: aarch64-apple-darwin,x86_64-apple-darwin
             build: --target universal-apple-darwin --bundles app
             artifact: macos-universal-dmg
@@ -163,15 +163,27 @@ jobs:
           MAAM_RELAY_URL: ${{ secrets.MAAM_RELAY_URL }}
           APPIMAGE_EXTRACT_AND_RUN: '1'
           NO_STRIP: 'true'
+          CARGO_TERM_COLOR: never
         run: |
           set -o pipefail
           if ! npm run tauri -- build ${{ matrix.build }} --config ${{ steps.pro_overlay.outputs.enabled == 'true' && 'src-tauri/tauri.desktop.pro.conf.json' || 'src-tauri/tauri.desktop.conf.json' }} --ci 2>&1 | tee /tmp/tauri-linux-build.log; then
-            grep -E 'error(\[E[0-9]+\])?:|Error |failed|FAILED|cannot find|missing|dpkg-deb|linuxdeploy' /tmp/tauri-linux-build.log | tail -n 20 | while IFS= read -r line; do
-              echo "::error title=Linux Build Error::${line}"
-            done
-            tail -n 15 /tmp/tauri-linux-build.log | while IFS= read -r line; do
-              echo "::error title=Linux Build Tail::${line}"
-            done
+            python3 - <<'PY'
+          import re
+          raw = open("/tmp/tauri-linux-build.log", errors="replace").read()
+          clean = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", raw)
+          lines = clean.splitlines()
+          err_chunks = []
+          for i, l in enumerate(lines):
+            if re.match(r"^\s*error(\[E\d+\])?:", l) or "failed to bundle" in l.lower() or "dpkg-deb" in l.lower() or "linuxdeploy" in l.lower():
+              err_chunks.append("\n".join(lines[i:min(len(lines), i + 6)]))
+          def emit(title, text):
+            msg = text.strip()[:3500].replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+            if msg:
+              print(f"::error title={title}::{msg}")
+          if err_chunks:
+            emit("Linux Build Errors", "\n---\n".join(err_chunks[:12]))
+          emit("Linux Build Tail", "\n".join(lines[-40:]))
+          PY
             exit 1
           fi
       - name: Pack macOS DMG and update archive
@@ -223,7 +235,7 @@ jobs:
       matrix:
         include:
           - name: macOS
-            runner: macos-14
+            runner: macos-26
             targets: aarch64-apple-darwin,x86_64-apple-darwin
             build: --target universal-apple-darwin --bundles app
             artifact: community-macos-universal-dmg
@@ -304,15 +316,27 @@ jobs:
           DIEHAO_EDITION: community
           APPIMAGE_EXTRACT_AND_RUN: '1'
           NO_STRIP: 'true'
+          CARGO_TERM_COLOR: never
         run: |
           set -o pipefail
           if ! npm run tauri -- build ${{ matrix.build }} --config src-tauri/tauri.desktop.conf.json --ci 2>&1 | tee /tmp/tauri-linux-build.log; then
-            grep -E 'error(\[E[0-9]+\])?:|Error |failed|FAILED|cannot find|missing|dpkg-deb|linuxdeploy' /tmp/tauri-linux-build.log | tail -n 20 | while IFS= read -r line; do
-              echo "::error title=Linux Build Error::${line}"
-            done
-            tail -n 15 /tmp/tauri-linux-build.log | while IFS= read -r line; do
-              echo "::error title=Linux Build Tail::${line}"
-            done
+            python3 - <<'PY'
+          import re
+          raw = open("/tmp/tauri-linux-build.log", errors="replace").read()
+          clean = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", raw)
+          lines = clean.splitlines()
+          err_chunks = []
+          for i, l in enumerate(lines):
+            if re.match(r"^\s*error(\[E\d+\])?:", l) or "failed to bundle" in l.lower() or "dpkg-deb" in l.lower() or "linuxdeploy" in l.lower():
+              err_chunks.append("\n".join(lines[i:min(len(lines), i + 6)]))
+          def emit(title, text):
+            msg = text.strip()[:3500].replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+            if msg:
+              print(f"::error title={title}::{msg}")
+          if err_chunks:
+            emit("Linux Build Errors", "\n---\n".join(err_chunks[:12]))
+          emit("Linux Build Tail", "\n".join(lines[-40:]))
+          PY
             exit 1
           fi
       - name: Pack macOS Community DMG and update archive
