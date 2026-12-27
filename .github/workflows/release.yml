@@ -30,7 +30,7 @@ jobs:
       matrix:
         include:
           - name: macOS
-            runner: macos-15
+            runner: macos-14
             targets: aarch64-apple-darwin,x86_64-apple-darwin
             build: --target universal-apple-darwin --bundles app
             artifact: macos-universal-dmg
@@ -61,19 +61,30 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y \
             libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
             libayatana-appindicator3-dev \
             librsvg2-dev \
             patchelf \
+            file \
+            xdg-utils \
+            libssl-dev \
             libxdo-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
             libxcb1-dev \
             libxcb-randr0-dev \
             libxcb-shm0-dev \
             libxcb-shape0-dev \
             libxcb-xfixes0-dev \
+            libgbm-dev \
+            libdrm-dev \
+            libwayland-dev \
             libdbus-1-dev \
             libpipewire-0.3-dev \
+            libspa-0.2-dev \
             libclang-dev \
             pkg-config
+          sudo apt-get install -y libfuse2t64 || sudo apt-get install -y libfuse2 || true
       - name: Check optional private extension overlay
         id: pro_overlay
         env:
@@ -134,15 +145,35 @@ jobs:
       - name: Build social-bridge sidecar binaries
         if: steps.pro_overlay.outputs.enabled == 'true'
         run: node .pro-overlay/scripts/build-social-bridge.mjs --targets ${{ matrix.targets }} --out-dir src-tauri/binaries
-      - env:
+      - if: matrix.name != 'Ubuntu'
+        env:
           DIEHAO_EDITION: official
           DIEHAO_SERVER_URL: ${{ secrets.DIEHAO_SERVER_URL }}
           DIEHAO_PRO_PUBLIC_KEY_B64: ${{ secrets.DIEHAO_PRO_PUBLIC_KEY_B64 }}
           MAAM_RELAY_URL: ${{ secrets.MAAM_RELAY_URL }}
           MACOSX_DEPLOYMENT_TARGET: ${{ matrix.name == 'macOS' && '13.0' || '' }}
-          APPIMAGE_EXTRACT_AND_RUN: ${{ matrix.name == 'Ubuntu' && '1' || '' }}
-          NO_STRIP: ${{ matrix.name == 'Ubuntu' && 'true' || '' }}
         run: npm run tauri -- build ${{ matrix.build }} --config ${{ steps.pro_overlay.outputs.enabled == 'true' && 'src-tauri/tauri.desktop.pro.conf.json' || 'src-tauri/tauri.desktop.conf.json' }} --ci
+      - name: Build official Linux desktop package
+        if: matrix.name == 'Ubuntu'
+        shell: bash
+        env:
+          DIEHAO_EDITION: official
+          DIEHAO_SERVER_URL: ${{ secrets.DIEHAO_SERVER_URL }}
+          DIEHAO_PRO_PUBLIC_KEY_B64: ${{ secrets.DIEHAO_PRO_PUBLIC_KEY_B64 }}
+          MAAM_RELAY_URL: ${{ secrets.MAAM_RELAY_URL }}
+          APPIMAGE_EXTRACT_AND_RUN: '1'
+          NO_STRIP: 'true'
+        run: |
+          set -o pipefail
+          if ! npm run tauri -- build ${{ matrix.build }} --config ${{ steps.pro_overlay.outputs.enabled == 'true' && 'src-tauri/tauri.desktop.pro.conf.json' || 'src-tauri/tauri.desktop.conf.json' }} --ci 2>&1 | tee /tmp/tauri-linux-build.log; then
+            grep -E 'error(\[E[0-9]+\])?:|Error |failed|FAILED|cannot find|missing|dpkg-deb|linuxdeploy' /tmp/tauri-linux-build.log | tail -n 20 | while IFS= read -r line; do
+              echo "::error title=Linux Build Error::${line}"
+            done
+            tail -n 15 /tmp/tauri-linux-build.log | while IFS= read -r line; do
+              echo "::error title=Linux Build Tail::${line}"
+            done
+            exit 1
+          fi
       - name: Pack macOS DMG and update archive
         if: matrix.name == 'macOS'
         run: |
@@ -192,7 +223,7 @@ jobs:
       matrix:
         include:
           - name: macOS
-            runner: macos-15
+            runner: macos-14
             targets: aarch64-apple-darwin,x86_64-apple-darwin
             build: --target universal-apple-darwin --bundles app
             artifact: community-macos-universal-dmg
@@ -223,19 +254,30 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y \
             libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
             libayatana-appindicator3-dev \
             librsvg2-dev \
             patchelf \
+            file \
+            xdg-utils \
+            libssl-dev \
             libxdo-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
             libxcb1-dev \
             libxcb-randr0-dev \
             libxcb-shm0-dev \
             libxcb-shape0-dev \
             libxcb-xfixes0-dev \
+            libgbm-dev \
+            libdrm-dev \
+            libwayland-dev \
             libdbus-1-dev \
             libpipewire-0.3-dev \
+            libspa-0.2-dev \
             libclang-dev \
             pkg-config
+          sudo apt-get install -y libfuse2t64 || sudo apt-get install -y libfuse2 || true
       - uses: actions/setup-node@v6
         with:
           node-version: 22
@@ -250,12 +292,29 @@ jobs:
       - name: Fetch sing-box sidecar binaries
         run: node scripts/fetch-sing-box.mjs --targets ${{ matrix.targets }}
       - name: Build pure open-source desktop package
+        if: matrix.name != 'Ubuntu'
         env:
           DIEHAO_EDITION: community
           MACOSX_DEPLOYMENT_TARGET: ${{ matrix.name == 'macOS' && '13.0' || '' }}
-          APPIMAGE_EXTRACT_AND_RUN: ${{ matrix.name == 'Ubuntu' && '1' || '' }}
-          NO_STRIP: ${{ matrix.name == 'Ubuntu' && 'true' || '' }}
         run: npm run tauri -- build ${{ matrix.build }} --config src-tauri/tauri.desktop.conf.json --ci
+      - name: Build pure open-source Linux desktop package
+        if: matrix.name == 'Ubuntu'
+        shell: bash
+        env:
+          DIEHAO_EDITION: community
+          APPIMAGE_EXTRACT_AND_RUN: '1'
+          NO_STRIP: 'true'
+        run: |
+          set -o pipefail
+          if ! npm run tauri -- build ${{ matrix.build }} --config src-tauri/tauri.desktop.conf.json --ci 2>&1 | tee /tmp/tauri-linux-build.log; then
+            grep -E 'error(\[E[0-9]+\])?:|Error |failed|FAILED|cannot find|missing|dpkg-deb|linuxdeploy' /tmp/tauri-linux-build.log | tail -n 20 | while IFS= read -r line; do
+              echo "::error title=Linux Build Error::${line}"
+            done
+            tail -n 15 /tmp/tauri-linux-build.log | while IFS= read -r line; do
+              echo "::error title=Linux Build Tail::${line}"
+            done
+            exit 1
+          fi
       - name: Pack macOS Community DMG and update archive
         if: matrix.name == 'macOS'
         run: |
