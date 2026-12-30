@@ -2220,74 +2220,26 @@ pub async fn send_and_stream_reply_with_meta(
   })
 }
 
+fn first_nonempty_map_str(map: &serde_json::Map<String, Value>, keys: &[&str]) -> Option<String> {
+  keys.iter().find_map(|k| map.get(*k).and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string))
+}
+
 fn extract_cue_reply_to_id(map: &serde_json::Map<String, Value>) -> Option<String> {
-  for key in [
-    "replyToEventId",
-    "replyToId",
-    "reply_to_id",
-    "replyTo",
-    "parentEventId",
-    "parentId",
-    "parent_id",
-    "inReplyTo",
-    "in_reply_to",
-    "triggerEventId",
-    "sourceEventId",
-  ] {
-    if let Some(s) = map
-      .get(key)
-      .and_then(|v| v.as_str())
-      .map(str::trim)
-      .filter(|s| !s.is_empty())
-    {
-      return Some(s.to_string());
-    }
-  }
-  None
+  first_nonempty_map_str(map, &["replyToEventId", "replyToId", "reply_to_id", "replyTo", "parentEventId", "parentId", "parent_id", "inReplyTo", "in_reply_to", "triggerEventId", "sourceEventId"])
 }
 
 fn find_turn_user_event_id(node: &Value) -> Option<String> {
   match node {
     Value::Object(map) => {
-      for key in ["userEventId", "userMessageId", "requestEventId", "triggerEventId"] {
-        if let Some(s) = map
-          .get(key)
-          .and_then(|v| v.as_str())
-          .map(str::trim)
-          .filter(|s| !s.is_empty())
-        {
-          return Some(s.to_string());
-        }
+      if let Some(s) = first_nonempty_map_str(map, &["userEventId", "userMessageId", "requestEventId", "triggerEventId"]) {
+        return Some(s);
       }
-      if map.get("type").and_then(|v| v.as_str()) == Some("chat")
-        && map.get("sender").and_then(|v| v.as_str()) == Some("user")
-      {
-        if let Some(id) = map
-          .get("id")
-          .and_then(|v| v.as_str())
-          .map(str::trim)
-          .filter(|s| !s.is_empty())
-        {
-          return Some(id.to_string());
-        }
+      if map.get("type").and_then(|v| v.as_str()) == Some("chat") && map.get("sender").and_then(|v| v.as_str()) == Some("user") {
+        if let Some(id) = first_nonempty_map_str(map, &["id"]) { return Some(id); }
       }
-      for key in ["events", "event", "items", "blocks"] {
-        if let Some(child) = map.get(key) {
-          if let Some(found) = find_turn_user_event_id(child) {
-            return Some(found);
-          }
-        }
-      }
-      None
+      ["events", "event", "items", "blocks"].iter().find_map(|k| map.get(*k).and_then(find_turn_user_event_id))
     }
-    Value::Array(arr) => {
-      for item in arr {
-        if let Some(found) = find_turn_user_event_id(item) {
-          return Some(found);
-        }
-      }
-      None
-    }
+    Value::Array(arr) => arr.iter().find_map(find_turn_user_event_id),
     _ => None,
   }
 }
@@ -2303,91 +2255,41 @@ fn scan_session_view_node(
   match node {
     Value::Array(arr) => {
       for item in arr {
-        scan_session_view_node(
-          item,
-          msgs,
-          latest_event_id,
-          latest_ts,
-          pending_parent,
-          inherited_turn_reply_to,
-        );
+        scan_session_view_node(item, msgs, latest_event_id, latest_ts, pending_parent, inherited_turn_reply_to);
       }
     }
     Value::Object(map) => {
-      let msg_status = map
-        .get("messageStatus")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-      let is_pending = pending_parent || msg_status == "pending";
+      let is_pending = pending_parent || map.get("messageStatus").and_then(|v| v.as_str()) == Some("pending");
       let ev_type = map.get("type").and_then(|v| v.as_str()).unwrap_or("");
       let ev_ts = map.get("timestamp").and_then(|v| v.as_u64()).unwrap_or(0);
-      if let Some(id) = map
-        .get("id")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-      {
-        if ev_type != "chatDelta" && ev_ts >= *latest_ts && ev_type != "" {
+      if let Some(id) = first_nonempty_map_str(map, &["id"]) {
+        if ev_type != "chatDelta" && !ev_type.is_empty() && ev_ts >= *latest_ts {
           *latest_ts = ev_ts;
-          *latest_event_id = Some(id.to_string());
+          *latest_event_id = Some(id.clone());
         }
-      }
-      if ev_type == "chat" && !is_pending {
-        let sender = map.get("sender").and_then(|v| v.as_str()).unwrap_or("");
-        let role = if sender == "user" {
-          Some("user")
-        } else if sender == "assistant" {
-          Some("assistant")
-        } else {
-          None
-        };
         let hidden = map.get("noRender").and_then(|v| v.as_bool()).unwrap_or(false)
           || map.get("userCanceled").and_then(|v| v.as_bool()).unwrap_or(false);
-        if let (Some(role_str), Some(id)) = (
-          role,
-          map
-            .get("id")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty()),
-        ) {
-          if !hidden {
-            let content = extract_event_content(map);
-            let attachments = extract_event_attachments(map);
-            let reply_to_id = if role_str == "assistant" {
-              extract_cue_reply_to_id(map).or_else(|| {
-                inherited_turn_reply_to
-                  .filter(|r| *r != id)
-                  .map(ToString::to_string)
-              })
-            } else {
-              None
-            };
+        let role = match map.get("sender").and_then(|v| v.as_str()) {
+          Some("user") => Some("user"),
+          Some("assistant") => Some("assistant"),
+          _ => None,
+        };
+        if ev_type == "chat" && !is_pending && !hidden {
+          if let Some(role_str) = role {
+            let (content, attachments) = (extract_event_content(map), extract_event_attachments(map));
+            let reply_to_id = (role_str == "assistant").then(|| {
+              extract_cue_reply_to_id(map).or_else(|| inherited_turn_reply_to.filter(|r| *r != id.as_str()).map(ToString::to_string))
+            }).flatten();
             if !content.trim().is_empty() || !attachments.is_empty() {
-              let replace = match msgs.get(id) {
-                None => true,
-                Some(prev) => {
-                  content.len() > prev.content.len()
-                    || attachments.len() > prev.attachments.len()
-                    || ev_ts > prev.created_at_ms
-                    || (prev.reply_to_id.is_none() && reply_to_id.is_some())
-                }
-              };
+              let replace = msgs.get(&id).is_none_or(|p| {
+                content.len() > p.content.len() || attachments.len() > p.attachments.len()
+                  || ev_ts > p.created_at_ms || (p.reply_to_id.is_none() && reply_to_id.is_some())
+              });
               if replace {
-                let kept_reply_to = reply_to_id.or_else(|| {
-                  msgs.get(id).and_then(|prev| prev.reply_to_id.clone())
+                let kept_reply_to = reply_to_id.or_else(|| msgs.get(&id).and_then(|p| p.reply_to_id.clone()));
+                msgs.insert(id.clone(), CueRemoteMessage {
+                  id, role: role_str.to_string(), content, created_at_ms: ev_ts, attachments, reply_to_id: kept_reply_to,
                 });
-                msgs.insert(
-                  id.to_string(),
-                  CueRemoteMessage {
-                    id: id.to_string(),
-                    role: role_str.to_string(),
-                    content,
-                    created_at_ms: ev_ts,
-                    attachments,
-                    reply_to_id: kept_reply_to,
-                  },
-                );
               }
             }
           }
@@ -2395,45 +2297,13 @@ fn scan_session_view_node(
       }
       for (k, v) in map {
         if k == "turns" {
-          if let Some(turns_arr) = v.as_array() {
-            for turn_node in turns_arr {
-              let turn_user_id = find_turn_user_event_id(turn_node);
-              scan_session_view_node(
-                turn_node,
-                msgs,
-                latest_event_id,
-                latest_ts,
-                is_pending,
-                turn_user_id.as_deref().or(inherited_turn_reply_to),
-              );
-            }
-          } else {
-            let turn_user_id = find_turn_user_event_id(v);
-            scan_session_view_node(
-              v,
-              msgs,
-              latest_event_id,
-              latest_ts,
-              is_pending,
-              turn_user_id.as_deref().or(inherited_turn_reply_to),
-            );
+          let nodes: Vec<&Value> = v.as_array().map(|a| a.iter().collect()).unwrap_or_else(|| vec![v]);
+          for turn_node in nodes {
+            let turn_uid = find_turn_user_event_id(turn_node);
+            scan_session_view_node(turn_node, msgs, latest_event_id, latest_ts, is_pending, turn_uid.as_deref().or(inherited_turn_reply_to));
           }
-        } else if k == "events"
-          || k == "event"
-          || k == "blocks"
-          || k == "items"
-          || k == "page"
-          || k == "result"
-          || k == "results"
-        {
-          scan_session_view_node(
-            v,
-            msgs,
-            latest_event_id,
-            latest_ts,
-            is_pending,
-            inherited_turn_reply_to,
-          );
+        } else if matches!(k.as_str(), "events" | "event" | "blocks" | "items" | "page" | "result" | "results") {
+          scan_session_view_node(v, msgs, latest_event_id, latest_ts, is_pending, inherited_turn_reply_to);
         }
       }
     }

@@ -1174,6 +1174,7 @@ pub(crate) struct DirectTaskRemoteBinding {
 #[derive(Debug, Clone)]
 pub(crate) struct CueMediaReservation {
   pub(crate) reservation_id: String,
+  pub(crate) user_msg_id: Option<String>,
   pub(crate) assistant_msg_id: Option<String>,
   pub(crate) task_id: Option<String>,
   pub(crate) expected_media_kind: Option<String>,

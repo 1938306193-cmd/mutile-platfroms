@@ -9606,118 +9606,66 @@ async fn send_on_connected_muse(
 #[allow(clippy::too_many_arguments)]
 fn extract_muse_user_entry_text(entry: &Value) -> String {
   let payload = entry.get("payload").unwrap_or(entry);
-  entry
-    .get("display_text")
-    .and_then(extract_muse_value_text)
-    .or_else(|| payload.get("display_text").and_then(extract_muse_value_text))
-    .or_else(|| entry.get("content").and_then(extract_muse_value_text))
-    .or_else(|| payload.get("content").and_then(extract_muse_value_text))
-    .or_else(|| entry.get("text").and_then(extract_muse_value_text))
-    .or_else(|| payload.get("text").and_then(extract_muse_value_text))
+  ["display_text", "content", "text"]
+    .iter()
+    .find_map(|k| entry.get(*k).and_then(extract_muse_value_text).or_else(|| payload.get(*k).and_then(extract_muse_value_text)))
     .unwrap_or_default()
 }
 
 fn extract_muse_entry_timestamp_ms(entry: &Value) -> Option<u64> {
   let payload = entry.get("payload").unwrap_or(entry);
-  for src in [entry, payload] {
-    for key in ["created_at_ms", "timestamp_ms", "timestamp", "created_at", "create_time"] {
-      if let Some(v) = src.get(key) {
-        if let Some(n) = v.as_u64() {
-          if n > 0 {
-            return Some(if n < 10_000_000_000 { n * 1000 } else { n });
-          }
-        }
-      }
-    }
-  }
-  None
+  [entry, payload].into_iter().find_map(|src| {
+    ["created_at_ms", "timestamp_ms", "timestamp", "created_at", "create_time"]
+      .iter()
+      .find_map(|k| src.get(*k).and_then(Value::as_u64).filter(|n| *n > 0))
+      .map(|n| if n < 10_000_000_000 { n * 1000 } else { n })
+  })
 }
 
-fn select_muse_history_turn_entries<'a>(
+pub(crate) fn select_muse_history_turn_entries<'a>(
   all_entries: &'a [&'a Value],
   clean_hint: Option<&str>,
   expected_user_node_id: Option<&str>,
   task_created_at_ms: Option<u64>,
 ) -> Option<Vec<&'a Value>> {
-  let chosen_user_idx: Option<usize>;
-  if let Some(node_id) = expected_user_node_id.map(str::trim).filter(|s| !s.is_empty()) {
-    let node_matches: Vec<usize> = all_entries
-      .iter()
-      .enumerate()
-      .filter(|(_, entry)| history_entry_role(entry) == "user" && muse_user_matches(entry, node_id))
-      .map(|(i, _)| i)
-      .collect();
-    if node_matches.len() == 1 {
-      chosen_user_idx = Some(node_matches[0]);
-    } else {
-      return None;
-    }
+  let chosen_user_idx = if let Some(node_id) = expected_user_node_id.map(str::trim).filter(|s| !s.is_empty()) {
+    let matches: Vec<usize> = all_entries.iter().enumerate()
+      .filter(|(_, e)| history_entry_role(e) == "user" && muse_user_matches(e, node_id))
+      .map(|(i, _)| i).collect();
+    (matches.len() == 1).then(|| matches[0])?
   } else if let Some(hint) = clean_hint.map(str::trim).filter(|s| !s.is_empty()) {
-    let matching_indices: Vec<usize> = all_entries
-      .iter()
-      .enumerate()
-      .filter(|(_, entry)| {
-        if history_entry_role(entry) != "user" {
-          return false;
-        }
-        let user_txt = extract_muse_user_entry_text(entry);
-        let u_trim = user_txt.trim();
-        !u_trim.is_empty()
-          && (u_trim == hint
-            || (u_trim.chars().count() >= 6 && (u_trim.contains(hint) || hint.contains(u_trim))))
+    let matches: Vec<usize> = all_entries.iter().enumerate()
+      .filter(|(_, e)| {
+        if history_entry_role(e) != "user" { return false; }
+        let u = extract_muse_user_entry_text(e);
+        let u_trim = u.trim();
+        !u_trim.is_empty() && (u_trim == hint || (u_trim.chars().count() >= 6 && (u_trim.contains(hint) || hint.contains(u_trim))))
       })
-      .map(|(i, _)| i)
-      .collect();
-    if matching_indices.is_empty() {
-      return None;
-    } else if matching_indices.len() == 1 {
-      chosen_user_idx = Some(matching_indices[0]);
-    } else if let Some(target_ms) = task_created_at_ms.filter(|t| *t > 0) {
-      // Duplicate identical prompts: ONLY disambiguate if timestamp uniquely pins one turn
-      let timed_matches: Vec<usize> = matching_indices
-        .into_iter()
-        .filter(|&idx| {
-          extract_muse_entry_timestamp_ms(all_entries[idx]).is_some_and(|ev_ms| {
-            ev_ms + 10_000 >= target_ms && ev_ms <= target_ms.saturating_add(120_000)
-          })
-        })
-        .collect();
-      if timed_matches.len() == 1 {
-        chosen_user_idx = Some(timed_matches[0]);
-      } else {
-        return None;
+      .map(|(i, _)| i).collect();
+    match matches.len() {
+      0 => return None,
+      1 => matches[0],
+      _ => {
+        let target_ms = task_created_at_ms.filter(|t| *t > 0)?;
+        let timed: Vec<usize> = matches.into_iter().filter(|&idx| {
+          extract_muse_entry_timestamp_ms(all_entries[idx])
+            .is_some_and(|ev| ev + 10_000 >= target_ms && ev <= target_ms.saturating_add(120_000))
+        }).collect();
+        (timed.len() == 1).then(|| timed[0])?
       }
-    } else {
-      // Duplicate identical prompts with no unique anchor: refuse to guess and bleed turns!
-      return None;
     }
   } else {
-    chosen_user_idx = all_entries
-      .iter()
-      .enumerate()
-      .rev()
-      .find(|(_, e)| history_entry_role(e) == "user")
-      .map(|(i, _)| i);
-  }
+    all_entries.iter().enumerate().rev().find(|(_, e)| history_entry_role(e) == "user").map(|(i, _)| i)?
+  };
 
-  let turn_entries: Vec<&Value> = match chosen_user_idx {
-    Some(ui) => all_entries[ui + 1..]
+  Some(
+    all_entries[chosen_user_idx + 1..]
       .iter()
       .copied()
       .take_while(|e| history_entry_role(e) != "user")
-      .filter(|e| {
-        history_entry_role(e) == "assistant" || muse_event_name(e) == "delta.presentation"
-      })
+      .filter(|e| history_entry_role(e) == "assistant" || muse_event_name(e) == "delta.presentation")
       .collect(),
-    None => all_entries
-      .iter()
-      .copied()
-      .filter(|e| {
-        history_entry_role(e) == "assistant" || muse_event_name(e) == "delta.presentation"
-      })
-      .collect(),
-  };
-  Some(turn_entries)
+  )
 }
 
 pub async fn fetch_latest_muse_history_reply(

@@ -45,137 +45,73 @@ pub struct DirectGenerationOptions {
 }
 
 impl DirectGenerationOptions {
-  pub fn is_video_task(&self) -> bool {
-    self
-      .task_type
-      .as_deref()
-      .map(str::trim)
-      .is_some_and(|t| t.eq_ignore_ascii_case("video") || t.eq_ignore_ascii_case("video_gen"))
+  fn has_task(&self, a: &str, b: &str) -> bool {
+    self.task_type.as_deref().map(str::trim)
+      .is_some_and(|t| t.eq_ignore_ascii_case(a) || t.eq_ignore_ascii_case(b))
   }
-
-  pub fn is_image_task(&self) -> bool {
-    self
-      .task_type
-      .as_deref()
-      .map(str::trim)
-      .is_some_and(|t| t.eq_ignore_ascii_case("image") || t.eq_ignore_ascii_case("image_gen"))
-  }
+  pub fn is_video_task(&self) -> bool { self.has_task("video", "video_gen") }
+  pub fn is_image_task(&self) -> bool { self.has_task("image", "image_gen") }
 
   pub fn validate_aspect_ratio(raw: &str) -> Result<Option<String>, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
-      return Ok(None);
-    }
-    let normalized = trimmed.replace('：', ":").replace('x', ":").replace('X', ":");
-    match normalized.as_str() {
-      "16:9" | "9:16" | "1:1" | "3:4" | "4:3" | "21:9" => Ok(Some(normalized)),
-      _ => Err(format!(
-        "不支持的画幅比例「{trimmed}」，仅支持 auto / 16:9 / 9:16 / 1:1 / 3:4 / 4:3 / 21:9"
-      )),
+    let t = raw.trim();
+    if t.is_empty() || t.eq_ignore_ascii_case("auto") { return Ok(None); }
+    let norm = t.replace('：', ":").replace(['x', 'X'], ":");
+    match norm.as_str() {
+      "16:9" | "9:16" | "1:1" | "3:4" | "4:3" | "21:9" => Ok(Some(norm)),
+      _ => Err(format!("不支持的画幅比例「{t}」，仅支持 auto / 16:9 / 9:16 / 1:1 / 3:4 / 4:3 / 21:9")),
     }
   }
 
   pub fn normalized_aspect_ratio(&self) -> Option<String> {
-    let raw = self.aspect_ratio.as_deref()?;
-    Self::validate_aspect_ratio(raw).ok().flatten()
+    Self::validate_aspect_ratio(self.aspect_ratio.as_deref()?).ok().flatten()
   }
 
   pub fn expected_media_kind(&self) -> Option<&'static str> {
-    if self.is_video_task() {
-      Some("video")
-    } else if self.is_image_task() {
-      Some("image")
-    } else {
-      None
-    }
+    if self.is_video_task() { Some("video") } else if self.is_image_task() { Some("image") } else { None }
   }
 
   fn contains_duration_hint(text: &str, secs: u32) -> bool {
-    let lower = text.to_ascii_lowercase();
-    let num = secs.to_string();
-    let mut search_from = 0usize;
-    while let Some(rel) = lower[search_from..].find(&num) {
-      let start = search_from + rel;
-      let end = start + num.len();
-      let prev_ok = lower[..start]
-        .chars()
-        .next_back()
-        .is_none_or(|c| !c.is_ascii_digit());
-      if prev_ok {
+    let (lower, num) = (text.to_ascii_lowercase(), secs.to_string());
+    let mut from = 0usize;
+    while let Some(rel) = lower[from..].find(&num) {
+      let (start, end) = (from + rel, from + rel + num.len());
+      if lower[..start].chars().next_back().is_none_or(|c| !c.is_ascii_digit()) {
         let rest = lower[end..].trim_start_matches(' ');
-        if rest.starts_with('秒') {
+        if rest.starts_with('秒') || rest.strip_prefix('s').is_some_and(|a| a.chars().next().is_none_or(|c| !c.is_ascii_alphabetic())) {
           return true;
         }
-        if let Some(after_s) = rest.strip_prefix('s') {
-          let next_ok = after_s
-            .chars()
-            .next()
-            .is_none_or(|c| !c.is_ascii_alphabetic());
-          if next_ok {
-            return true;
-          }
-        }
       }
-      search_from = end;
+      from = end;
     }
     false
   }
 
   pub fn format_prompt_for_natural_video_provider(&self, prompt: &str) -> String {
-    let trimmed = prompt.trim();
-    if !self.is_video_task()
-      && !self.is_image_task()
-      && self.duration_secs.is_none()
-      && self.normalized_aspect_ratio().is_none()
-    {
-      return trimmed.to_string();
+    let t = prompt.trim();
+    if !self.is_video_task() && !self.is_image_task() && self.duration_secs.is_none() && self.normalized_aspect_ratio().is_none() {
+      return t.to_string();
     }
+    let lower = t.to_ascii_lowercase();
     let mut hints = Vec::new();
     if let Some(secs) = self.duration_secs.filter(|s| *s > 0) {
-      if !Self::contains_duration_hint(trimmed, secs) {
-        hints.push(format!("时长 {secs} 秒"));
-      }
+      if !Self::contains_duration_hint(t, secs) { hints.push(format!("时长 {secs} 秒")); }
     }
     if let Some(ratio) = self.normalized_aspect_ratio() {
-      if !trimmed.contains(&ratio) {
-        hints.push(format!("画幅比例 {ratio}"));
-      }
+      if !t.contains(&ratio) { hints.push(format!("画幅比例 {ratio}")); }
     }
     if let Some(model) = self.video_model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-      if !trimmed.to_ascii_lowercase().contains(&model.to_ascii_lowercase()) {
-        let label = if self.is_image_task() { "模型" } else { "视频模型" };
-        hints.push(format!("{label} {model}"));
+      if !lower.contains(&model.to_ascii_lowercase()) {
+        hints.push(format!("{} {model}", if self.is_image_task() { "模型" } else { "视频模型" }));
       }
     }
-    let lower = trimmed.to_ascii_lowercase();
-    let base = if self.is_video_task() {
-      let has_video_verb = trimmed.contains("视频") || lower.contains("video");
-      if !has_video_verb {
-        format!("请生成一段视频：{trimmed}")
-      } else {
-        trimmed.to_string()
-      }
-    } else if self.is_image_task() {
-      let has_image_verb = trimmed.contains("图片")
-        || trimmed.contains("画一")
-        || trimmed.contains("生成图")
-        || trimmed.contains("生图")
-        || lower.contains("image")
-        || lower.contains("draw")
-        || lower.contains("picture");
-      if !has_image_verb {
-        format!("请生成一张图片：{trimmed}")
-      } else {
-        trimmed.to_string()
-      }
+    let base = if self.is_video_task() && !(t.contains("视频") || lower.contains("video")) {
+      format!("请生成一段视频：{t}")
+    } else if self.is_image_task() && !(["图片", "画一", "生成图", "生图"].iter().any(|k| t.contains(k)) || ["image", "draw", "picture"].iter().any(|k| lower.contains(k))) {
+      format!("请生成一张图片：{t}")
     } else {
-      trimmed.to_string()
+      t.to_string()
     };
-    if hints.is_empty() {
-      base
-    } else {
-      format!("{base}\n（参数要求：{}）", hints.join("，"))
-    }
+    if hints.is_empty() { base } else { format!("{base}\n（参数要求：{}）", hints.join("，")) }
   }
 }
 
@@ -399,14 +335,10 @@ pub fn classify_transport_hint(chain: &str, is_timeout: bool, is_connect: bool) 
 }
 
 pub fn sanitize_url_for_mcp(raw: &str) -> Option<String> {
-  let trimmed = raw.trim();
-  if trimmed.is_empty() || trimmed.starts_with("data:") {
-    return None;
-  }
-  let mut parsed = url::Url::parse(trimmed).ok()?;
-  if !matches!(parsed.scheme(), "http" | "https") {
-    return None;
-  }
+  let t = raw.trim();
+  if t.is_empty() || t.starts_with("data:") { return None; }
+  let mut parsed = url::Url::parse(t).ok()?;
+  if !matches!(parsed.scheme(), "http" | "https") { return None; }
   let _ = parsed.set_username("");
   let _ = parsed.set_password(None);
   parsed.set_query(None);
@@ -414,456 +346,163 @@ pub fn sanitize_url_for_mcp(raw: &str) -> Option<String> {
   Some(parsed.to_string())
 }
 
-fn is_sensitive_param_key(key: &str) -> bool {
+pub(crate) fn is_sensitive_secret_key(key: &str) -> bool {
   let low = key.trim().to_ascii_lowercase();
   matches!(
     low.as_str(),
-    "policy"
-      | "signature"
-      | "key-pair-id"
-      | "x-amz-signature"
-      | "x-amz-security-token"
-      | "x-amz-credential"
-      | "token"
-      | "access_token"
-      | "refresh_token"
-      | "sessionid"
-      | "sessionid_ss"
-      | "sid_tt"
-      | "sid_guard"
-      | "passport_csrf_token"
-      | "passport_csrf_token_default"
-      | "mstoken"
-      | "x-bogus"
-      | "a_bogus"
-      | "auth"
-      | "sig"
-      | "sign"
-      | "key"
-      | "apikey"
-      | "api_key"
-      | "secret"
-      | "password"
-      | "passwd"
-      | "pwd"
-      | "cookie"
-      | "authorization"
-  ) || low.contains("token")
-    || low.contains("signature")
-    || low.contains("secret")
-    || low.contains("cookie")
-    || low.contains("session")
-    || low.contains("passwd")
-    || low.contains("password")
+    "policy" | "signature" | "key-pair-id" | "x-amz-signature" | "x-amz-security-token"
+      | "x-amz-credential" | "token" | "access_token" | "refresh_token" | "bearer_token"
+      | "sessionid" | "sessionid_ss" | "sid_tt" | "sid_guard" | "passport_csrf_token"
+      | "passport_csrf_token_default" | "x-tt-passport-csrf-token" | "mstoken"
+      | "x-bogus" | "a_bogus" | "auth" | "sig" | "sign" | "apikey" | "api_key"
+      | "secret" | "password" | "passwd" | "pwd" | "cookie" | "set-cookie" | "authorization"
+  ) || ["token", "signature", "secret", "cookie", "session", "passwd", "password"]
+    .iter()
+    .any(|k| low.contains(k))
 }
 
 fn find_next_url_scheme_offset(rest: &str) -> Option<usize> {
   let bytes = rest.as_bytes();
-  let mut i = 0usize;
-  while i < bytes.len() {
-    if bytes[i].is_ascii_alphabetic() {
-      let tail = &rest[i..];
-      let matched = [
-        "https://",
-        "http://",
-        "socks5h://",
-        "socks5://",
-        "wss://",
-        "ws://",
-      ]
-      .iter()
-      .any(|scheme| {
-        tail.len() >= scheme.len()
-          && tail.is_char_boundary(scheme.len())
-          && tail[..scheme.len()].eq_ignore_ascii_case(scheme)
-      });
-      if matched {
-        return Some(i);
-      }
-    }
-    i += 1;
-  }
-  None
-}
-
-fn is_url_stop_char(c: char) -> bool {
-  c.is_whitespace()
-    || matches!(
-      c,
-      '"' | '\''
-        | '`'
-        | '<'
-        | '>'
-        | '['
-        | ']'
-        | '{'
-        | '}'
-        | '，'
-        | '。'
-        | '；'
-        | '：'
-        | '！'
-        | '？'
-        | '、'
-        | '（'
-        | '）'
-        | '【'
-        | '】'
-        | '《'
-        | '》'
-        | '“'
-        | '”'
-        | '‘'
-        | '’'
-    )
+  (0..bytes.len()).find(|&i| {
+    bytes[i].is_ascii_alphabetic()
+      && ["https://", "http://", "socks5h://", "socks5://", "wss://", "ws://"].iter().any(|s| {
+        let tail = &rest[i..];
+        tail.len() >= s.len() && tail.is_char_boundary(s.len()) && tail[..s.len()].eq_ignore_ascii_case(s)
+      })
+  })
 }
 
 fn scan_url_candidate_len(url_rest: &str) -> usize {
-  let mut open_parens = 0usize;
-  let mut raw_end = url_rest.len();
+  let (mut open_parens, mut raw_end) = (0usize, url_rest.len());
   for (idx, c) in url_rest.char_indices() {
-    if is_url_stop_char(c) {
+    if c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '<' | '>' | '[' | ']' | '{' | '}' | '，' | '。' | '；' | '：' | '！' | '？' | '、' | '（' | '）' | '【' | '】' | '《' | '》' | '“' | '”' | '‘' | '’') {
       raw_end = idx;
       break;
     }
-    if c == '(' {
-      open_parens = open_parens.saturating_add(1);
-    } else if c == ')' {
-      if open_parens == 0 {
-        raw_end = idx;
-        break;
-      }
-      open_parens -= 1;
-    }
+    if c == '(' { open_parens = open_parens.saturating_add(1); }
+    else if c == ')' { if open_parens == 0 { raw_end = idx; break; } open_parens -= 1; }
   }
-  // Strip trailing sentence punctuation (e.g. `,`, `.`, `;`, `:`) while preserving
-  // internal punctuation such as commas inside URL paths/queries (`a,b?k=v`).
-  let mut end = raw_end;
-  while end > 0 {
-    let slice = &url_rest[..end];
-    if let Some(last_ch) = slice.chars().next_back() {
-      if matches!(last_ch, ',' | '.' | ';' | ':') {
-        end -= last_ch.len_utf8();
-        continue;
-      }
-    }
-    break;
-  }
-  end
+  url_rest[..raw_end].trim_end_matches([',', '.', ';', ':']).len()
 }
 
 fn redact_malformed_url_candidate(candidate: &str) -> String {
-  let without_frag = candidate.split('#').next().unwrap_or(candidate);
-  let (base, had_q) = match without_frag.split_once('?') {
-    Some((b, _)) => (b, true),
-    None => (without_frag, false),
-  };
-  let masked_base = if let Some((scheme, rest_after)) = base.split_once("://") {
-    let authority_end = rest_after.find('/').unwrap_or(rest_after.len());
-    let authority = &rest_after[..authority_end];
-    let path_part = &rest_after[authority_end..];
-    if let Some((_, host_part)) = authority.rsplit_once('@') {
-      format!("{scheme}://redacted@{host_part}{path_part}")
-    } else {
-      base.to_string()
-    }
-  } else {
-    base.to_string()
-  };
-  if had_q {
-    format!("{masked_base}?<redacted>")
-  } else {
-    masked_base
-  }
+  let no_frag = candidate.split('#').next().unwrap_or(candidate);
+  let (base, had_q) = no_frag.split_once('?').map_or((no_frag, false), |(b, _)| (b, true));
+  let masked = if let Some((scheme, rest)) = base.split_once("://") {
+    let auth_end = rest.find('/').unwrap_or(rest.len());
+    if let Some((_, host)) = rest[..auth_end].rsplit_once('@') {
+      format!("{scheme}://redacted@{host}{}", &rest[auth_end..])
+    } else { base.to_string() }
+  } else { base.to_string() };
+  if had_q { format!("{masked}?<redacted>") } else { masked }
 }
 
-fn redact_urls_in_text(input: &str, strip_all_query: bool) -> String {
-  let mut out = String::with_capacity(input.len());
-  let mut cursor = 0usize;
-  let bytes = input.as_bytes();
-  while cursor < bytes.len() {
+fn redact_urls_in_text(input: &str) -> String {
+  let (mut out, mut cursor) = (String::with_capacity(input.len()), 0usize);
+  while cursor < input.len() {
     let rest = &input[cursor..];
-    let Some(offset) = find_next_url_scheme_offset(rest) else {
-      out.push_str(rest);
-      break;
-    };
+    let Some(offset) = find_next_url_scheme_offset(rest) else { out.push_str(rest); break; };
     out.push_str(&rest[..offset]);
     let url_start = cursor + offset;
     let url_rest = &input[url_start..];
     let url_len = scan_url_candidate_len(url_rest);
     if url_len == 0 {
-      if let Some(ch) = url_rest.chars().next() {
-        out.push(ch);
-        cursor = url_start + ch.len_utf8();
-      } else {
-        break;
-      }
-      continue;
+      if let Some(ch) = url_rest.chars().next() { out.push(ch); cursor = url_start + ch.len_utf8(); continue; }
+      break;
     }
     let candidate = &url_rest[..url_len];
+    let already_placeholder = candidate.ends_with('?') && url_rest[url_len..].starts_with("<redacted>");
     if let Ok(mut parsed) = url::Url::parse(candidate) {
-      let has_cred = !parsed.username().is_empty() || parsed.password().is_some();
       let has_query = parsed.query().is_some();
-      if has_cred {
+      if !parsed.username().is_empty() || parsed.password().is_some() {
         let _ = parsed.set_username("redacted");
         let _ = parsed.set_password(None);
       }
-      if strip_all_query {
-        parsed.set_query(None);
-        parsed.set_fragment(None);
-        out.push_str(parsed.as_str());
-        if has_query {
-          out.push_str("?<redacted>");
-        }
-      } else {
-        if has_query {
-          let pairs: Vec<(String, String)> = parsed
-            .query_pairs()
-            .map(|(k, v)| {
-              if is_sensitive_param_key(&k) {
-                (k.into_owned(), "<redacted>".to_string())
-              } else {
-                (k.into_owned(), v.into_owned())
-              }
-            })
-            .collect();
-          parsed.set_query(None);
-          {
-            let mut qp = parsed.query_pairs_mut();
-            for (k, v) in pairs {
-              qp.append_pair(&k, &v);
-            }
-          }
-        }
-        out.push_str(parsed.as_str());
-      }
-    } else if strip_all_query {
-      out.push_str(&redact_malformed_url_candidate(candidate));
+      parsed.set_query(None);
+      parsed.set_fragment(None);
+      out.push_str(parsed.as_str());
+      if has_query { out.push_str("?<redacted>"); }
     } else {
-      out.push_str(candidate);
+      out.push_str(&redact_malformed_url_candidate(candidate));
     }
-    cursor = url_start + url_len;
+    cursor = url_start + url_len + if already_placeholder { "<redacted>".len() } else { 0 };
   }
   out
 }
 
-fn redact_bearer_tokens_in_text(input: &str) -> String {
-  let mut out = String::with_capacity(input.len());
-  let mut scan = 0usize;
-  let bytes = input.as_bytes();
-  while scan < bytes.len() {
-    let tail = &input[scan..];
-    if tail.len() >= 6
-      && tail.is_char_boundary(6)
-      && tail[..6].eq_ignore_ascii_case("bearer")
-    {
-      let prev_ok = scan == 0
-        || !input[..scan]
-          .chars()
-          .next_back()
-          .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
-      if prev_ok {
-        let after_word = &tail[6..];
-        let mut sep_len = 0usize;
-        for (idx, c) in after_word.char_indices() {
-          if c.is_whitespace() || matches!(c, ':' | '=') {
-            sep_len = idx + c.len_utf8();
-          } else {
-            break;
+fn redact_kv_and_json_secrets(input: &str) -> String {
+  let (bytes, mut out, mut i) = (input.as_bytes(), String::with_capacity(input.len()), 0usize);
+  while i < bytes.len() {
+    if bytes[i] == b'"' {
+      if let Some(k_rel) = input[i + 1..].find(['"', '\r', '\n']) {
+        let k_end = i + 1 + k_rel;
+        if bytes[k_end] == b'"' && is_sensitive_secret_key(&input[i + 1..k_end]) {
+          let rest = &input[k_end + 1..];
+          if let Some(after_q) = rest.trim_start().strip_prefix(':').and_then(|s| s.trim_start().strip_prefix('"')) {
+            let prefix_len = rest.len() - after_q.len();
+            let (mut esc, mut val_end) = (false, after_q.len());
+            for (idx, ch) in after_q.char_indices() {
+              if esc { esc = false; continue; }
+              if ch == '\\' { esc = true; } else if ch == '"' { val_end = idx; break; }
+            }
+            out.push_str(&input[i..k_end + 1 + prefix_len]);
+            out.push_str(if val_end == 0 { "" } else { "<redacted>" });
+            if val_end < after_q.len() { out.push('"'); i = k_end + 1 + prefix_len + val_end + 1; } else { i = bytes.len(); }
+            continue;
           }
         }
+      }
+    }
+    let word_start = i == 0 || !input[..i].chars().next_back().is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+    if word_start && bytes[i].is_ascii_alphabetic() {
+      let tail = &input[i..];
+      if tail.len() >= 6 && tail.is_char_boundary(6) && tail[..6].eq_ignore_ascii_case("bearer") {
+        let after = &tail[6..];
+        let sep_len = after.len() - after.trim_start_matches(|c: char| (c.is_whitespace() && !matches!(c, '\r' | '\n')) || matches!(c, ':' | '=')).len();
         if sep_len > 0 {
-          out.push_str(&tail[..6 + sep_len]);
-          let tok_rest = &after_word[sep_len..];
-          let tok_len = tok_rest
-            .find(|c: char| {
-              c.is_whitespace()
-                || matches!(c, '"' | '\'' | ',' | ';' | ')' | '}' | ']')
-            })
-            .unwrap_or(tok_rest.len());
+          let tok_rest = &after[sep_len..];
+          let tok_len = tok_rest.find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | ')' | '}' | ']')).unwrap_or(tok_rest.len());
           let tok = &tok_rest[..tok_len];
-          if tok.is_empty() || tok == "<redacted>" {
-            out.push_str(tok);
-          } else {
-            out.push_str("<redacted>");
-          }
-          scan += 6 + sep_len + tok_len;
+          out.push_str(&tail[..6 + sep_len]);
+          out.push_str(if tok.is_empty() || tok == "<redacted>" { tok } else { "<redacted>" });
+          i += 6 + sep_len + tok_len;
           continue;
         }
       }
-    }
-    if let Some(ch) = tail.chars().next() {
-      out.push(ch);
-      scan += ch.len_utf8();
-    } else {
-      break;
-    }
-  }
-  out
-}
-
-fn redact_kv_secrets_in_text(input: &str) -> String {
-  let mut text = redact_bearer_tokens_in_text(input);
-
-  // Redact common key=value / "key":"value" / Header: value secret patterns
-  for pat in [
-    "sessionid=",
-    "sessionid_ss=",
-    "sid_tt=",
-    "sid_guard=",
-    "passport_csrf_token=",
-    "passport_csrf_token_default=",
-    "mstoken=",
-    "x-bogus=",
-    "a_bogus=",
-    "policy=",
-    "signature=",
-    "key-pair-id=",
-    "access_token=",
-    "refresh_token=",
-    "x-amz-security-token=",
-    "x-amz-signature=",
-    "auth=",
-    "sig=",
-    "sign=",
-    "token=",
-    "secret=",
-    "api_key=",
-    "apikey=",
-    "password=",
-    "passwd=",
-    "cookie:",
-    "set-cookie:",
-    "authorization:",
-    "x-tt-passport-csrf-token:",
-  ] {
-    let mut out = String::with_capacity(text.len());
-    let mut scan = 0usize;
-    let mut changed = false;
-    while scan < text.len() {
-      let sub_low = text[scan..].to_ascii_lowercase();
-      let Some(rel) = sub_low.find(pat) else {
-        out.push_str(&text[scan..]);
-        break;
-      };
-      let abs = scan + rel;
-      let prev_is_word = abs > 0
-        && text[..abs]
-          .chars()
-          .next_back()
-          .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
-      if prev_is_word {
-        out.push_str(&text[scan..abs + 1]);
-        scan = abs + 1;
+      let mut k_end = i;
+      while k_end < bytes.len() && (bytes[k_end].is_ascii_alphanumeric() || matches!(bytes[k_end], b'_' | b'-')) {
+        k_end += 1;
+      }
+      let key = &input[i..k_end];
+      if k_end < bytes.len() && bytes[k_end] == b'=' && is_sensitive_secret_key(key) {
+        let after = &input[k_end + 1..];
+        let val_len = after.find(|c: char| c.is_whitespace() || matches!(c, '&' | ';' | '"' | '\'' | ',' | ')' | '}' | ']')).unwrap_or(after.len());
+        let val = &after[..val_len];
+        out.push_str(&input[i..k_end + 1]);
+        out.push_str(if val.is_empty() || val == "<redacted>" { val } else { "<redacted>" });
+        i = k_end + 1 + val_len;
         continue;
       }
-      let val_start = abs + pat.len();
-      out.push_str(&text[scan..val_start]);
-      let after = &text[val_start..];
-      let ws_prefix_len = if pat.ends_with(':') {
-        after.len()
-          - after
-            .trim_start_matches(|c: char| c.is_whitespace() && !matches!(c, '\r' | '\n'))
-            .len()
-      } else {
-        0
-      };
-      out.push_str(&after[..ws_prefix_len]);
-      let val_slice = &after[ws_prefix_len..];
-      let end_delim = |c: char| {
-        if pat.ends_with(':') {
-          matches!(c, '\r' | '\n')
-        } else {
-          c.is_whitespace() || matches!(c, '&' | ';' | '"' | '\'' | ',' | ')' | '}' | ']')
-        }
-      };
-      let val_len = val_slice.find(end_delim).unwrap_or(val_slice.len());
-      let val = &val_slice[..val_len];
-      if val == "<redacted>" || val.is_empty() {
-        out.push_str(val);
-      } else {
-        out.push_str("<redacted>");
-        changed = true;
+      if k_end < bytes.len() && bytes[k_end] == b':' && matches!(key.to_ascii_lowercase().as_str(), "cookie" | "set-cookie" | "authorization" | "x-tt-passport-csrf-token" | "x-api-key" | "x-auth-token") {
+        let after = &input[k_end + 1..];
+        let ws_len = after.len() - after.trim_start_matches(|c: char| c.is_whitespace() && !matches!(c, '\r' | '\n')).len();
+        let val_slice = &after[ws_len..];
+        let val_len = val_slice.find(['\r', '\n']).unwrap_or(val_slice.len());
+        let val = &val_slice[..val_len];
+        out.push_str(&input[i..k_end + 1 + ws_len]);
+        out.push_str(if val.is_empty() || val == "<redacted>" { val } else { "<redacted>" });
+        i = k_end + 1 + ws_len + val_len;
+        continue;
       }
-      scan = val_start + ws_prefix_len + val_len;
     }
-    if changed {
-      text = out;
-    }
+    if let Some(ch) = input[i..].chars().next() { out.push(ch); i += ch.len_utf8(); } else { break; }
   }
-
-  // Redact JSON string values for sensitive keys like "token":"..." / "cookie":"..."
-  for key in [
-    "\"cookie\"",
-    "\"token\"",
-    "\"access_token\"",
-    "\"refresh_token\"",
-    "\"authorization\"",
-    "\"sessionid\"",
-    "\"password\"",
-    "\"secret\"",
-    "\"signature\"",
-    "\"policy\"",
-    "\"bearer_token\"",
-  ] {
-    let mut out = String::with_capacity(text.len());
-    let mut scan = 0usize;
-    let mut changed = false;
-    while scan < text.len() {
-      let sub_low = text[scan..].to_ascii_lowercase();
-      let Some(rel) = sub_low.find(key) else {
-        out.push_str(&text[scan..]);
-        break;
-      };
-      let abs = scan + rel;
-      let after_key = abs + key.len();
-      let rest = &text[after_key..];
-      let trimmed_colon = rest.trim_start();
-      if let Some(after_colon) = trimmed_colon.strip_prefix(':') {
-        let trimmed_val = after_colon.trim_start();
-        if let Some(after_quote) = trimmed_val.strip_prefix('"') {
-          let prefix_len = rest.len() - after_quote.len();
-          let mut escaped = false;
-          let mut val_end = after_quote.len();
-          for (idx, ch) in after_quote.char_indices() {
-            if escaped {
-              escaped = false;
-              continue;
-            }
-            if ch == '\\' {
-              escaped = true;
-            } else if ch == '"' {
-              val_end = idx;
-              break;
-            }
-          }
-          out.push_str(&text[scan..after_key + prefix_len]);
-          if &after_quote[..val_end] == "<redacted>" {
-            out.push_str("<redacted>");
-          } else {
-            out.push_str("<redacted>");
-            changed = true;
-          }
-          scan = after_key + prefix_len + val_end;
-          continue;
-        }
-      }
-      out.push_str(&text[scan..after_key]);
-      scan = after_key;
-    }
-    if changed {
-      text = out;
-    }
-  }
-  text
+  out
 }
 
 pub fn redact_sensitive_text(raw: &str) -> String {
-  if raw.is_empty() {
-    return String::new();
-  }
-  let pass1 = redact_urls_in_text(raw, true);
-  redact_kv_secrets_in_text(&pass1)
+  if raw.is_empty() { return String::new(); }
+  redact_kv_and_json_secrets(&redact_urls_in_text(raw))
 }
 
 pub fn format_reqwest_error(err: &reqwest::Error) -> String {

@@ -29,6 +29,8 @@ mod site_adapters;
 mod storage;
 mod sync_bundle;
 mod updater;
+#[cfg(all(test, desktop))]
+mod video_mcp_prop_tests;
 mod welfare;
 
 use platform::ProxyTestResult;

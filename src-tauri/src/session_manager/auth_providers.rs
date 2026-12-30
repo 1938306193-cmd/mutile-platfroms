@@ -1089,39 +1089,20 @@ impl SessionManager {
   }
 
   fn acquire_cue_sync_mutex(&self, uuid: &str) -> Arc<tokio::sync::Mutex<()>> {
-    let mut map = self
-      .cue_sync_locks
-      .lock()
-      .unwrap_or_else(|e| e.into_inner());
-    map
-      .entry(uuid.to_string())
-      .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-      .clone()
+    self.cue_sync_locks.lock().unwrap_or_else(|e| e.into_inner())
+      .entry(uuid.to_string()).or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))).clone()
   }
 
   pub(crate) fn record_cue_media_source_url(&self, local_path: &str, raw_url: &str) {
     let lp = local_path.trim();
-    if lp.is_empty() {
-      return;
-    }
-    let stable = crate::protocol_client::sanitize_url_for_mcp(raw_url)
-      .unwrap_or_else(|| raw_url.trim().to_string());
-    if stable.is_empty() || stable.starts_with("data:") {
-      return;
-    }
+    let stable = crate::protocol_client::sanitize_url_for_mcp(raw_url).unwrap_or_else(|| raw_url.trim().to_string());
+    if lp.is_empty() || stable.is_empty() || stable.starts_with("data:") { return; }
     if let Ok(mut idx) = self.cue_media_source_index.lock() {
       idx.insert(lp.to_string(), stable);
       if idx.len() > 2048 {
-        let drop_keys: Vec<String> = idx.keys().take(512).cloned().collect();
-        for k in drop_keys {
-          idx.remove(&k);
-        }
+        for k in idx.keys().take(512).cloned().collect::<Vec<_>>() { idx.remove(&k); }
       }
     }
-  }
-
-  pub(crate) fn cue_media_stable_key(item: &GroupMediaAttachment) -> (String, String, String) {
-    Self::cue_media_stable_key_with_source(item, None)
   }
 
   pub(crate) fn cue_media_stable_key_with_source(
@@ -1129,42 +1110,35 @@ impl SessionManager {
     source_index: Option<&HashMap<String, String>>,
   ) -> (String, String, String) {
     let kind = item.kind.trim().to_ascii_lowercase();
-    let indexed_url = source_index.and_then(|idx| {
-      item
-        .local_path
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .and_then(|lp| idx.get(lp))
-        .cloned()
+    let indexed = source_index.and_then(|idx| {
+      item.local_path.as_deref().map(str::trim).filter(|s| !s.is_empty()).and_then(|lp| idx.get(lp)).cloned()
     });
-    let stable_url = indexed_url.unwrap_or_else(|| {
-      crate::protocol_client::sanitize_url_for_mcp(&item.url)
-        .unwrap_or_else(|| item.url.trim().to_string())
+    let stable_url = indexed.unwrap_or_else(|| {
+      crate::protocol_client::sanitize_url_for_mcp(&item.url).unwrap_or_else(|| item.url.trim().to_string())
     });
-    let name = item.name.as_deref().unwrap_or("").trim().to_string();
-    (kind, stable_url, name)
+    (kind, stable_url, item.name.as_deref().unwrap_or("").trim().to_string())
+  }
+
+  pub(crate) fn cue_media_items_match(
+    a: &GroupMediaAttachment,
+    b: &GroupMediaAttachment,
+    source_index: Option<&HashMap<String, String>>,
+  ) -> bool {
+    let (ka, kb) = (Self::cue_media_stable_key_with_source(a, source_index), Self::cue_media_stable_key_with_source(b, source_index));
+    if ka == kb { return true; }
+    let stripped = |u: &str| { let t = u.trim(); t.is_empty() || t.starts_with("data:") };
+    ka.0 == kb.0 && !ka.2.is_empty() && ka.2 == kb.2 && (stripped(&a.url) || stripped(&b.url))
   }
 
   pub(crate) fn is_valid_cached_media_file(cache_dir: &Path, local_path: Option<&str>) -> bool {
-    local_path
-      .map(str::trim)
-      .filter(|s| !s.is_empty())
-      .is_some_and(|lp| {
-        let p = cache_dir.join(lp);
-        std::fs::metadata(&p).is_ok_and(|md| md.is_file() && md.len() > 0)
-      })
+    local_path.map(str::trim).filter(|s| !s.is_empty())
+      .is_some_and(|lp| std::fs::metadata(cache_dir.join(lp)).is_ok_and(|md| md.is_file() && md.len() > 0))
   }
 
   fn is_likely_preview_image(item: &GroupMediaAttachment) -> bool {
-    if !item.kind.eq_ignore_ascii_case("image") {
-      return false;
-    }
-    let name_low = item.name.as_deref().unwrap_or("").to_ascii_lowercase();
-    let url_low = item.url.to_ascii_lowercase();
-    ["preview", "thumb", "poster", "cover", "frame", "snapshot"]
-      .iter()
-      .any(|kw| name_low.contains(kw) || url_low.contains(kw))
+    if !item.kind.eq_ignore_ascii_case("image") { return false; }
+    let (n, u) = (item.name.as_deref().unwrap_or("").to_ascii_lowercase(), item.url.to_ascii_lowercase());
+    ["preview", "thumb", "poster", "cover", "frame", "snapshot"].iter().any(|kw| n.contains(kw) || u.contains(kw))
   }
 
   pub(crate) fn partition_cue_attachments_with_cache(
@@ -1172,51 +1146,23 @@ impl SessionManager {
     existing_for_msg: Option<&[GroupMediaAttachment]>,
     cache_dir: &Path,
     source_index: &HashMap<String, String>,
-  ) -> (
-    Vec<Option<GroupMediaAttachment>>,
-    Vec<(usize, (String, Option<String>, Option<String>))>,
-  ) {
-    let mut resolved_items: Vec<Option<GroupMediaAttachment>> = vec![None; attachments.len()];
-    let mut missing: Vec<(usize, (String, Option<String>, Option<String>))> = Vec::new();
+  ) -> (Vec<Option<GroupMediaAttachment>>, Vec<(usize, (String, Option<String>, Option<String>))>) {
+    let (mut resolved, mut missing) = (vec![None; attachments.len()], Vec::new());
     for (idx, (url, mime, name)) in attachments.iter().enumerate() {
-      let kind = crate::protocol_cue::classify_cue_attachment_kind(
-        url,
-        mime.as_deref(),
-        name.as_deref(),
-      )
-      .to_string();
-      let stable_url = crate::protocol_client::sanitize_url_for_mcp(url)
-        .unwrap_or_else(|| url.trim().to_string());
-      let clean_name = name.as_deref().unwrap_or("").trim().to_string();
-      let cand_key = (kind.clone(), stable_url.clone(), clean_name.clone());
-      let reused = existing_for_msg.and_then(|ex_list| {
-        ex_list.iter().find(|ex| {
-          if !Self::is_valid_cached_media_file(cache_dir, ex.local_path.as_deref()) {
-            return false;
-          }
-          if Self::cue_media_stable_key_with_source(ex, Some(source_index)) == cand_key {
-            return true;
-          }
-          // After restart, Cue cached images may have `url` replaced with `data:...` or cleared
-          // by `media_cache.rs`; match same message's cached attachment by (kind, non-empty name).
-          let ex_url_stripped = ex.url.trim();
-          (ex_url_stripped.is_empty() || ex_url_stripped.starts_with("data:"))
-            && ex.kind.eq_ignore_ascii_case(&kind)
-            && !clean_name.is_empty()
-            && ex
-              .name
-              .as_deref()
-              .map(str::trim)
-              .is_some_and(|n| n == clean_name)
+      let cand = GroupMediaAttachment {
+        kind: crate::protocol_cue::classify_cue_attachment_kind(url, mime.as_deref(), name.as_deref()).to_string(),
+        url: url.clone(), local_path: None, mime_type: mime.clone(), name: name.clone(),
+        text_preview: None, size_bytes: None, sync_blob_sha256: None,
+      };
+      let hit = existing_for_msg.and_then(|list| {
+        list.iter().find(|ex| {
+          Self::is_valid_cached_media_file(cache_dir, ex.local_path.as_deref())
+            && Self::cue_media_items_match(ex, &cand, Some(source_index))
         })
       });
-      if let Some(hit) = reused {
-        resolved_items[idx] = Some(hit.clone());
-      } else {
-        missing.push((idx, (url.clone(), mime.clone(), name.clone())));
-      }
+      if let Some(h) = hit { resolved[idx] = Some(h.clone()); } else { missing.push((idx, (url.clone(), mime.clone(), name.clone()))); }
     }
-    (resolved_items, missing)
+    (resolved, missing)
   }
 
   pub(crate) fn merge_cue_media_items(
@@ -1224,52 +1170,47 @@ impl SessionManager {
     incoming: Vec<GroupMediaAttachment>,
     cache_dir: &Path,
   ) -> (Vec<GroupMediaAttachment>, bool) {
-    if incoming.is_empty() {
-      return (existing.to_vec(), false);
-    }
+    if incoming.is_empty() { return (existing.to_vec(), false); }
     let mut merged = Vec::with_capacity(incoming.len().max(existing.len()));
-    let mut merged_keys: HashSet<(String, String, String)> = HashSet::new();
     for mut item in incoming {
-      let key = Self::cue_media_stable_key(&item);
-      let item_cached = Self::is_valid_cached_media_file(cache_dir, item.local_path.as_deref());
-      if !item_cached {
+      if !Self::is_valid_cached_media_file(cache_dir, item.local_path.as_deref()) {
         if let Some(prev) = existing.iter().find(|e| {
-          Self::cue_media_stable_key(e) == key
+          Self::cue_media_items_match(e, &item, None)
             && Self::is_valid_cached_media_file(cache_dir, e.local_path.as_deref())
         }) {
           item.local_path = prev.local_path.clone();
-          if item.size_bytes.is_none() {
-            item.size_bytes = prev.size_bytes;
-          }
-          if item.mime_type.is_none() {
-            item.mime_type = prev.mime_type.clone();
-          }
+          if item.size_bytes.is_none() { item.size_bytes = prev.size_bytes; }
+          if item.mime_type.is_none() { item.mime_type = prev.mime_type.clone(); }
         }
       }
-      merged_keys.insert(key);
-      merged.push(item);
+      if !merged.iter().any(|m| Self::cue_media_items_match(m, &item, None)) {
+        merged.push(item);
+      }
     }
-    // Preserve sibling media from `existing` on partial incoming updates, EXCEPT when
-    // explicit preview thumbnail image(s) are replaced by rendered video(s).
-    let replacing_preview_images_with_video = !existing.is_empty()
+    // Preserve sibling media on partial incoming updates, except preview thumbnail -> rendered video replacement.
+    let replace_preview = !existing.is_empty()
       && existing.iter().all(Self::is_likely_preview_image)
       && merged.iter().any(|m| m.kind.eq_ignore_ascii_case("video"));
-    if !replacing_preview_images_with_video {
+    if !replace_preview {
       for prev in existing {
-        let prev_key = Self::cue_media_stable_key(prev);
-        if !merged_keys.contains(&prev_key) {
-          merged_keys.insert(prev_key);
+        if !merged.iter().any(|m| Self::cue_media_items_match(m, prev, None)) {
           merged.push(prev.clone());
         }
       }
     }
     let changed = existing.len() != merged.len()
       || existing.iter().zip(merged.iter()).any(|(a, b)| {
-        Self::cue_media_stable_key(a) != Self::cue_media_stable_key(b)
-          || a.local_path != b.local_path
-          || a.kind != b.kind
+        !Self::cue_media_items_match(a, b, None) || a.local_path != b.local_path || a.kind != b.kind
       });
     (merged, changed)
+  }
+
+  fn cue_other_topic_remote_ids(chat: &CueDirectChatRecord) -> HashSet<String> {
+    chat.archived_topics.iter()
+      .filter(|t| Some(t.id.as_str()) != chat.active_topic_id.as_deref())
+      .flat_map(|t| t.messages.iter())
+      .filter_map(|lm| lm.remote_id.clone())
+      .collect()
   }
 
   #[allow(clippy::too_many_arguments)]
@@ -1289,515 +1230,216 @@ impl SessionManager {
     prepared: Vec<(crate::protocol_cue::CueRemoteMessage, Vec<GroupMediaAttachment>)>,
     cancelled_msg_ids: &HashSet<String>,
   ) -> (bool, Option<(String, String)>, Option<(String, String)>) {
-    // Re-verify active topic identity under the final write lock so a topic switch
-    // during network fetch/download can NEVER cross-write messages into the wrong topic!
-    if &chat.active_topic_id != pre_active_topic_id {
+    if &chat.active_topic_id != pre_active_topic_id
+      || expected_topic_id.is_some_and(|exp| chat.active_topic_id.as_deref() != Some(exp))
+      || expected_assistant_msg_id.is_some_and(|mid| cancelled_msg_ids.contains(mid) || !chat.messages.iter().any(|m| m.id == mid))
+    {
       return (false, None, None);
     }
-    if let Some(exp_tid) = expected_topic_id {
-      if chat.active_topic_id.as_deref() != Some(exp_tid) {
-        return (false, None, None);
-      }
-    }
-    if let Some(exp_mid) = expected_assistant_msg_id {
-      if cancelled_msg_ids.contains(exp_mid) {
-        return (false, None, None);
-      }
-      if !chat.messages.iter().any(|m| m.id == exp_mid) {
-        return (false, None, None);
-      }
-    }
-    let is_msg_cancelled = |m: &GroupChatMessage| -> bool {
-      cancelled_msg_ids.contains(&m.id) || m.error.as_deref() == Some("已手动停止生成")
-    };
-
+    let is_cancelled = |m: &GroupChatMessage| cancelled_msg_ids.contains(&m.id) || m.error.as_deref() == Some("已手动停止生成");
     let mut dirty = false;
-    let mut notify_msg: Option<(String, String)> = None;
-    let mut desktop_action_target: Option<(String, String)> = None;
+    let (mut notify_msg, mut desktop_action_target) = (None, None);
     if let Some(tu) = thread_url.filter(|s| !s.trim().is_empty()) {
-      if chat.thread_url.as_deref() != Some(tu.as_str()) {
-        chat.thread_url = Some(tu);
-        dirty = true;
-      }
+      if chat.thread_url.as_deref() != Some(tu.as_str()) { chat.thread_url = Some(tu); dirty = true; }
     }
     if !has_inflight {
       if let Some(eid) = latest_event_id.filter(|s| !s.trim().is_empty()) {
-        if chat.last_remote_event_id.as_deref() != Some(eid.as_str()) {
-          chat.last_remote_event_id = Some(eid);
-          dirty = true;
-        }
+        if chat.last_remote_event_id.as_deref() != Some(eid.as_str()) { chat.last_remote_event_id = Some(eid); dirty = true; }
       }
     }
-
     if !has_inflight && !prepared.is_empty() {
-      let min_local_ts = chat
-        .messages
-        .iter()
-        .map(|m| m.created_at_ms)
-        .filter(|t| *t > 0)
-        .min();
-      let other_topic_remote_ids: HashSet<String> = chat
-        .archived_topics
-        .iter()
-        .filter(|t| Some(t.id.as_str()) != chat.active_topic_id.as_deref())
-        .flat_map(|t| t.messages.iter())
-        .filter_map(|lm| lm.remote_id.clone())
-        .collect();
+      let min_local_ts = chat.messages.iter().map(|m| m.created_at_ms).filter(|t| *t > 0).min();
+      let other_topic_remote_ids = Self::cue_other_topic_remote_ids(chat);
+      // CE-4: collect remote_id anchors of all cancelled turns (assistant + its trigger user msg)
+      let mut cancelled_remote_anchors: HashSet<String> = HashSet::new();
+      for (idx, lm) in chat.messages.iter().enumerate() {
+        if is_cancelled(lm) {
+          if let Some(r) = &lm.remote_id { cancelled_remote_anchors.insert(r.clone()); }
+          if let Some(r) = &lm.reply_to_id { cancelled_remote_anchors.insert(r.clone()); }
+          if let Some(u) = chat.messages[..idx].iter().rev().find(|u| u.role == "user") {
+            if let Some(r) = &u.remote_id { cancelled_remote_anchors.insert(r.clone()); }
+          }
+        }
+      }
+      let latest_turn_cancelled_ts = chat.messages.iter().rposition(|m| m.role == "user").and_then(|u_idx| {
+        chat.messages[u_idx + 1..].iter().find(|m| m.role == "assistant" && is_cancelled(m)).map(|m| m.created_at_ms)
+      });
       let mut skip_custom_role_reply = false;
-
-      for (m, media) in prepared.into_iter() {
+      for (m, media) in prepared {
         let clean_text = m.content.trim().to_string();
         if m.role == "user" {
-          let is_custom_tag = clean_text.starts_with("[角色设定]")
-            || clean_text.starts_with("[角色设定：")
-            || other_topic_remote_ids.contains(&m.id);
-          skip_custom_role_reply = is_custom_tag;
-          if is_custom_tag {
+          skip_custom_role_reply = clean_text.starts_with("[角色设定]") || clean_text.starts_with("[角色设定：") || other_topic_remote_ids.contains(&m.id);
+          if skip_custom_role_reply { continue; }
+        } else if m.role == "assistant" {
+          if other_topic_remote_ids.contains(&m.id) || skip_custom_role_reply { continue; }
+          if m.reply_to_id.as_deref().is_some_and(|r| cancelled_remote_anchors.contains(r)) { continue; }
+          if m.reply_to_id.is_none()
+            && latest_turn_cancelled_ts.is_some_and(|cts| m.created_at_ms == 0 || m.created_at_ms <= cts.saturating_add(900_000))
+            && !chat.messages.iter().any(|lm| lm.remote_id.as_deref() == Some(m.id.as_str()))
+          {
             continue;
           }
-        } else if m.role == "assistant"
-          && (other_topic_remote_ids.contains(&m.id) || skip_custom_role_reply)
-        {
-          continue;
         }
-        if only_assistant_push && m.role != "assistant" {
-          continue;
-        }
-        if clean_text.is_empty() && media.is_empty() {
-          continue;
-        }
-
-        if let Some(existing) = chat
-          .messages
-          .iter_mut()
-          .find(|lm| lm.remote_id.as_deref() == Some(m.id.as_str()))
-        {
-          if is_msg_cancelled(existing) {
-            continue;
-          }
-          let text_upgraded = existing.status == GroupReplyStatus::Done
-            && !clean_text.is_empty()
-            && clean_text != existing.content.trim()
-            && clean_text.len() >= existing.content.trim().len();
-          let (merged_media, media_upgraded) =
-            Self::merge_cue_media_items(&existing.media, media, write_cache_dir);
-          if text_upgraded {
-            existing.content = clean_text.clone();
-            if only_assistant_push
-              && m.role == "assistant"
-              && !crate::desktop_tools::parse_desktop_action_blocks(&existing.content).is_empty()
-            {
-              desktop_action_target = Some((existing.id.clone(), existing.content.clone()));
+        if (only_assistant_push && m.role != "assistant") || (clean_text.is_empty() && media.is_empty()) { continue; }
+        if let Some(ex) = chat.messages.iter_mut().find(|lm| lm.remote_id.as_deref() == Some(m.id.as_str())) {
+          if is_cancelled(ex) { continue; }
+          if ex.status == GroupReplyStatus::Done && !clean_text.is_empty() && clean_text != ex.content.trim() && clean_text.len() >= ex.content.trim().len() {
+            ex.content = clean_text;
+            if only_assistant_push && m.role == "assistant" && !crate::desktop_tools::parse_desktop_action_blocks(&ex.content).is_empty() {
+              desktop_action_target = Some((ex.id.clone(), ex.content.clone()));
             }
             dirty = true;
           }
-          if media_upgraded {
-            existing.media = merged_media;
-            dirty = true;
-          }
-          if existing.reply_to_id.is_none() && m.reply_to_id.is_some() {
-            existing.reply_to_id = m.reply_to_id.clone();
-            dirty = true;
-          }
+          let (merged, up) = Self::merge_cue_media_items(&ex.media, media, write_cache_dir);
+          if up { ex.media = merged; dirty = true; }
+          if ex.reply_to_id.is_none() && m.reply_to_id.is_some() { ex.reply_to_id = m.reply_to_id; dirty = true; }
           continue;
         }
-
-        if let Some(min_ts) = min_local_ts {
-          if m.created_at_ms > 0 && m.created_at_ms + 60_000 < min_ts {
-            continue;
-          }
-        }
-
-        let matched_local = chat.messages.iter_mut().find(|lm| {
-          if lm.remote_id.is_some() || lm.role != m.role || is_msg_cancelled(lm) {
-            return false;
-          }
-          if m.created_at_ms > 0 && lm.created_at_ms.abs_diff(m.created_at_ms) > 180_000 {
-            return false;
-          }
-          let lt = lm.content.trim();
-          if lt.is_empty() {
-            return false;
-          }
-          lt == clean_text
-            || (lt.len() >= 12 && (clean_text.starts_with(lt) || lt.starts_with(&clean_text)))
-        });
-        if let Some(lm) = matched_local {
+        if min_local_ts.is_some_and(|min_ts| m.created_at_ms > 0 && m.created_at_ms + 60_000 < min_ts) { continue; }
+        if let Some(lm) = chat.messages.iter_mut().find(|lm| {
+          lm.remote_id.is_none() && lm.role == m.role && !is_cancelled(lm)
+            && (m.created_at_ms == 0 || lm.created_at_ms.abs_diff(m.created_at_ms) <= 180_000)
+            && { let lt = lm.content.trim(); !lt.is_empty() && (lt == clean_text || (lt.len() >= 12 && (clean_text.starts_with(lt) || lt.starts_with(&clean_text)))) }
+        }) {
           lm.remote_id = Some(m.id);
-          if lm.reply_to_id.is_none() && m.reply_to_id.is_some() {
-            lm.reply_to_id = m.reply_to_id.clone();
-          }
-          if lm.status == GroupReplyStatus::Done && clean_text.len() > lm.content.trim().len() {
-            lm.content = clean_text;
-          }
-          let (merged_media, media_upgraded) =
-            Self::merge_cue_media_items(&lm.media, media, write_cache_dir);
-          if media_upgraded {
-            lm.media = merged_media;
-          }
+          if lm.reply_to_id.is_none() && m.reply_to_id.is_some() { lm.reply_to_id = m.reply_to_id; }
+          if lm.status == GroupReplyStatus::Done && clean_text.len() > lm.content.trim().len() { lm.content = clean_text; }
+          let (merged, up) = Self::merge_cue_media_items(&lm.media, media, write_cache_dir);
+          if up { lm.media = merged; }
           dirty = true;
           continue;
         }
-
         if m.role == "assistant" {
           if let Some(err_idx) = chat.messages.iter().rposition(|lm| {
-            lm.role == "assistant"
-              && lm.remote_id.is_none()
-              && lm.status == GroupReplyStatus::Error
-              && !is_msg_cancelled(lm)
+            lm.role == "assistant" && lm.remote_id.is_none() && lm.status == GroupReplyStatus::Error && !is_cancelled(lm)
           }) {
-            let prev_user_ts = chat.messages[..err_idx]
-              .iter()
-              .rev()
-              .find(|u| u.role == "user")
-              .map(|u| u.created_at_ms)
-              .unwrap_or(0);
-            if m.created_at_ms == 0 || m.created_at_ms + 5_000 >= prev_user_ts {
-              let preview = Self::format_notification_preview(
-                &clean_text,
-                !media.is_empty(),
-                ui_english,
-              );
+            let prev_u_ts = chat.messages[..err_idx].iter().rev().find(|u| u.role == "user").map(|u| u.created_at_ms).unwrap_or(0);
+            if m.created_at_ms == 0 || m.created_at_ms + 5_000 >= prev_u_ts {
               if !clean_text.is_empty() || !media.is_empty() {
-                notify_msg = Some((format!("Cue · {alias}"), preview));
+                notify_msg = Some((format!("Cue · {alias}"), Self::format_notification_preview(&clean_text, !media.is_empty(), ui_english)));
               }
-              let target = &mut chat.messages[err_idx];
-              target.status = GroupReplyStatus::Done;
-              target.content = clean_text;
-              target.error = None;
-              target.stage_label = None;
-              target.media = media;
-              target.remote_id = Some(m.id);
-              if target.reply_to_id.is_none() && m.reply_to_id.is_some() {
-                target.reply_to_id = m.reply_to_id.clone();
-              }
+              let t = &mut chat.messages[err_idx];
+              t.status = GroupReplyStatus::Done; t.content = clean_text; t.error = None; t.stage_label = None;
+              t.media = media; t.remote_id = Some(m.id);
+              if t.reply_to_id.is_none() && m.reply_to_id.is_some() { t.reply_to_id = m.reply_to_id; }
               dirty = true;
               continue;
             }
           }
         }
-
-        if only_assistant_push
-          && m.role == "assistant"
-          && (!clean_text.is_empty() || !media.is_empty())
-        {
-          let preview = Self::format_notification_preview(
-            &clean_text,
-            !media.is_empty(),
-            ui_english,
-          );
-          notify_msg = Some((format!("Cue · {alias}"), preview));
+        if only_assistant_push && m.role == "assistant" && (!clean_text.is_empty() || !media.is_empty()) {
+          notify_msg = Some((format!("Cue · {alias}"), Self::format_notification_preview(&clean_text, !media.is_empty(), ui_english)));
         }
-
-        let created_at_ms = if m.created_at_ms > 0 { m.created_at_ms } else { now_ms() };
         let local_msg_id = format!("cue-{}", m.id);
-        if only_assistant_push
-          && m.role == "assistant"
-          && !crate::desktop_tools::parse_desktop_action_blocks(&clean_text).is_empty()
-        {
+        if only_assistant_push && m.role == "assistant" && !crate::desktop_tools::parse_desktop_action_blocks(&clean_text).is_empty() {
           desktop_action_target = Some((local_msg_id.clone(), clean_text.clone()));
         }
         chat.messages.push(GroupChatMessage {
-          id: local_msg_id,
-          role: m.role.clone(),
-          sender: if m.role == "assistant" {
-            Some(key.clone())
-          } else {
-            None
-          },
-          sender_name: if m.role == "assistant" {
-            alias.to_string()
-          } else {
-            "我".to_string()
-          },
-          content: clean_text,
-          created_at_ms,
-          status: GroupReplyStatus::Done,
-          targets: if m.role == "user" {
-            vec![key.clone()]
-          } else {
-            Vec::new()
-          },
-          error: None,
-          stage_label: None,
-          hop_depth: 0,
-          auto_routed_channel: None,
-          media,
-          pending_approval: None,
-          remote_id: Some(m.id),
-          note_actions: Vec::new(),
-          reply_to_id: m.reply_to_id.clone(),
-          task: None,
+          id: local_msg_id, role: m.role.clone(),
+          sender: (m.role == "assistant").then(|| key.clone()),
+          sender_name: if m.role == "assistant" { alias.to_string() } else { "我".to_string() },
+          content: clean_text, created_at_ms: if m.created_at_ms > 0 { m.created_at_ms } else { now_ms() },
+          status: GroupReplyStatus::Done, targets: if m.role == "user" { vec![key.clone()] } else { Vec::new() },
+          error: None, stage_label: None, hop_depth: 0, auto_routed_channel: None, media,
+          pending_approval: None, remote_id: Some(m.id), note_actions: Vec::new(), reply_to_id: m.reply_to_id, task: None,
         });
         dirty = true;
       }
-
-      if dirty {
-        chat.messages.sort_by_key(|m| m.created_at_ms);
-      }
+      if dirty { chat.messages.sort_by_key(|m| m.created_at_ms); }
     }
-
     (dirty, notify_msg, desktop_action_target)
   }
 
   pub(super) async fn merge_cue_remote_messages(
-    self: &Arc<Self>,
-    app: &AppHandle,
-    uuid: &str,
-    cookie_header: Option<&str>,
-    proxy_url: Option<&url::Url>,
-    thread_url: Option<String>,
-    remote_msgs: Vec<crate::protocol_cue::CueRemoteMessage>,
-    latest_event_id: Option<String>,
-    only_assistant_push: bool,
+    self: &Arc<Self>, app: &AppHandle, uuid: &str, cookie_header: Option<&str>, proxy_url: Option<&url::Url>,
+    thread_url: Option<String>, remote_msgs: Vec<crate::protocol_cue::CueRemoteMessage>,
+    latest_event_id: Option<String>, only_assistant_push: bool,
   ) -> bool {
-    self
-      .merge_cue_remote_messages_in_topic(
-        app,
-        uuid,
-        cookie_header,
-        proxy_url,
-        thread_url,
-        remote_msgs,
-        latest_event_id,
-        only_assistant_push,
-        None,
-        None,
-      )
-      .await
+    self.merge_cue_remote_messages_in_topic(app, uuid, cookie_header, proxy_url, thread_url, remote_msgs, latest_event_id, only_assistant_push, None, None).await
   }
 
   #[allow(clippy::too_many_arguments)]
   pub(super) async fn merge_cue_remote_messages_in_topic(
-    self: &Arc<Self>,
-    app: &AppHandle,
-    uuid: &str,
-    cookie_header: Option<&str>,
-    proxy_url: Option<&url::Url>,
-    thread_url: Option<String>,
-    remote_msgs: Vec<crate::protocol_cue::CueRemoteMessage>,
-    latest_event_id: Option<String>,
-    only_assistant_push: bool,
-    expected_topic_id: Option<&str>,
-    expected_assistant_msg_id: Option<&str>,
+    self: &Arc<Self>, app: &AppHandle, uuid: &str, cookie_header: Option<&str>, proxy_url: Option<&url::Url>,
+    thread_url: Option<String>, remote_msgs: Vec<crate::protocol_cue::CueRemoteMessage>,
+    latest_event_id: Option<String>, only_assistant_push: bool,
+    expected_topic_id: Option<&str>, expected_assistant_msg_id: Option<&str>,
   ) -> bool {
     let sync_mutex = self.acquire_cue_sync_mutex(uuid);
     let _sync_guard = sync_mutex.lock().await;
-
-    let key = AccountKey {
-      provider_id: ProviderId::cue(),
-      uuid: uuid.to_string(),
-    };
-    // Pre-filter under brief lock BEFORE any network media downloads to avoid wasted/duplicate downloads
-    let precheck = {
+    let key = AccountKey { provider_id: ProviderId::cue(), uuid: uuid.to_string() };
+    let (app_data_dir, cache_dir, pre_has_inflight, local_empty, min_local_ts, other_topic_remote_ids, existing_media_by_remote_id, pre_active_topic_id) = {
       let locked = self.inner.lock().await;
-      let Some(acc) = locked
-        .store
-        .accounts
-        .iter()
-        .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
-      else {
-        return false;
-      };
-      if acc.auth_state != AuthState::Authenticated || Self::is_active_cue_role_custom(acc) {
-        return false;
-      }
-      let has_inflight = self
-        .direct_inflight_cancels
-        .lock()
-        .map(|m| m.keys().any(|(p, u, _)| p.is_cue() && u == uuid))
-        .unwrap_or(false);
-      let cache_dir = locked.app_data_dir.join("media_cache");
-      let chat_opt = locked.store.cue_direct_chats.iter().find(|c| {
-        c.provider_id.as_ref().unwrap_or(&ProviderId::cue()) == &key.provider_id
-          && c.account_uuid == uuid
-      });
-      let pre_active_topic_id = chat_opt.and_then(|c| c.active_topic_id.clone());
-      if let Some(exp_tid) = expected_topic_id {
-        if pre_active_topic_id.as_deref() != Some(exp_tid) {
-          return false;
-        }
-      }
-      if let Some(exp_mid) = expected_assistant_msg_id {
-        if !chat_opt.is_some_and(|c| c.messages.iter().any(|m| m.id == exp_mid)) {
-          return false;
-        }
-      }
-      let local_empty = chat_opt.is_none_or(|c| c.messages.is_empty());
-      let min_local_ts = chat_opt.and_then(|c| {
-        c.messages
-          .iter()
-          .map(|m| m.created_at_ms)
-          .filter(|t| *t > 0)
-          .min()
-      });
-      let other_topic_remote_ids: HashSet<String> = chat_opt
-        .map(|c| {
-          c.archived_topics
-            .iter()
-            .filter(|t| Some(t.id.as_str()) != c.active_topic_id.as_deref())
-            .flat_map(|t| t.messages.iter())
-            .filter_map(|lm| lm.remote_id.clone())
-            .collect()
-        })
-        .unwrap_or_default();
-      let mut existing_media_by_remote_id: HashMap<String, Vec<GroupMediaAttachment>> =
-        HashMap::new();
+      let Some(acc) = locked.store.accounts.iter().find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid) else { return false; };
+      if acc.auth_state != AuthState::Authenticated || Self::is_active_cue_role_custom(acc) { return false; }
+      let has_inflight = self.direct_inflight_cancels.lock().map(|m| m.keys().any(|(p, u, _)| p.is_cue() && u == uuid)).unwrap_or(false);
+      let chat_opt = locked.store.cue_direct_chats.iter().find(|c| c.provider_id.as_ref().unwrap_or(&ProviderId::cue()) == &key.provider_id && c.account_uuid == uuid);
+      let pre_tid = chat_opt.and_then(|c| c.active_topic_id.clone());
+      if expected_topic_id.is_some_and(|e| pre_tid.as_deref() != Some(e))
+        || expected_assistant_msg_id.is_some_and(|mid| !chat_opt.is_some_and(|c| c.messages.iter().any(|m| m.id == mid)))
+      { return false; }
+      let mut by_rid = HashMap::new();
       if let Some(chat) = chat_opt {
         for lm in &chat.messages {
-          if let Some(ref rid) = lm.remote_id {
-            if !lm.media.is_empty() {
-              existing_media_by_remote_id.insert(rid.clone(), lm.media.clone());
-            }
-          }
+          if let Some(ref rid) = lm.remote_id { if !lm.media.is_empty() { by_rid.insert(rid.clone(), lm.media.clone()); } }
         }
       }
       (
-        locked.app_data_dir.clone(),
-        cache_dir,
-        has_inflight,
-        local_empty,
-        min_local_ts,
-        other_topic_remote_ids,
-        existing_media_by_remote_id,
-        pre_active_topic_id,
+        locked.app_data_dir.clone(), locked.app_data_dir.join("media_cache"), has_inflight,
+        chat_opt.is_none_or(|c| c.messages.is_empty()),
+        chat_opt.and_then(|c| c.messages.iter().map(|m| m.created_at_ms).filter(|t| *t > 0).min()),
+        chat_opt.map(Self::cue_other_topic_remote_ids).unwrap_or_default(),
+        by_rid, pre_tid,
       )
     };
 
-    let (
-      app_data_dir,
-      cache_dir,
-      pre_has_inflight,
-      local_empty,
-      min_local_ts,
-      other_topic_remote_ids,
-      existing_media_by_remote_id,
-      pre_active_topic_id,
-    ) = precheck;
-
     let mut prepared = Vec::new();
     if !pre_has_inflight && !remote_msgs.is_empty() {
-      let total = remote_msgs.len();
-      let start_idx = if local_empty && total > 30 { total - 30 } else { 0 };
+      let start_idx = if local_empty && remote_msgs.len() > 30 { remote_msgs.len() - 30 } else { 0 };
       let mut skip_custom_role_reply = false;
       for m in remote_msgs.into_iter().skip(start_idx) {
         let clean_text = m.content.trim();
         if m.role == "user" {
-          let is_custom_tag = clean_text.starts_with("[角色设定]")
-            || clean_text.starts_with("[角色设定：")
-            || other_topic_remote_ids.contains(&m.id);
-          skip_custom_role_reply = is_custom_tag;
-          if is_custom_tag {
-            continue;
-          }
-        } else if m.role == "assistant"
-          && (other_topic_remote_ids.contains(&m.id) || skip_custom_role_reply)
-        {
-          continue;
-        }
-        if only_assistant_push && m.role != "assistant" {
-          continue;
-        }
+          skip_custom_role_reply = clean_text.starts_with("[角色设定]") || clean_text.starts_with("[角色设定：") || other_topic_remote_ids.contains(&m.id);
+          if skip_custom_role_reply { continue; }
+        } else if m.role == "assistant" && (other_topic_remote_ids.contains(&m.id) || skip_custom_role_reply) { continue; }
+        if only_assistant_push && m.role != "assistant" { continue; }
         let existing_for_msg = existing_media_by_remote_id.get(&m.id);
-        if existing_for_msg.is_none() {
-          if let Some(min_ts) = min_local_ts {
-            if m.created_at_ms > 0 && m.created_at_ms + 60_000 < min_ts {
-              continue;
-            }
-          }
-        }
-        // Pre-check local disk cache BEFORE convert_attachments_to_media using stable source URL
-        // index so already-cached Cue images (whose `url` became `data:...` or `""`) are NEVER re-downloaded!
+        if existing_for_msg.is_none() && min_local_ts.is_some_and(|min_ts| m.created_at_ms > 0 && m.created_at_ms + 60_000 < min_ts) { continue; }
+        let source_snap = self.cue_media_source_index.lock().map(|g| g.clone()).unwrap_or_default();
         let media = if !m.attachments.is_empty() {
-          let source_index_snap = self
-            .cue_media_source_index
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_default();
-          let (mut resolved_items, missing) = Self::partition_cue_attachments_with_cache(
-            &m.attachments,
-            existing_for_msg.map(Vec::as_slice),
-            &cache_dir,
-            &source_index_snap,
-          );
+          let (mut resolved, missing) = Self::partition_cue_attachments_with_cache(&m.attachments, existing_for_msg.map(Vec::as_slice), &cache_dir, &source_snap);
           if !missing.is_empty() {
-            let missing_slots: Vec<usize> = missing.iter().map(|(i, _)| *i).collect();
-            let missing_urls: Vec<String> = missing.iter().map(|(_, (u, _, _))| u.clone()).collect();
-            let missing_raw_atts: Vec<(String, Option<String>, Option<String>)> =
-              missing.into_iter().map(|(_, att)| att).collect();
-            let converted = crate::protocol_cue::convert_attachments_to_media(
-              proxy_url,
-              cookie_header.unwrap_or_default(),
-              &m.content,
-              missing_raw_atts,
-            )
-            .await;
-            let downloaded = Self::cache_group_media_attachments(
-              &app_data_dir,
-              &ProviderId::cue(),
-              proxy_url,
-              cookie_header.unwrap_or_default(),
-              converted,
-            )
-            .await;
-            let mut dl_iter = downloaded.into_iter();
-            for (slot_idx, orig_url) in missing_slots.into_iter().zip(missing_urls.into_iter()) {
-              if let Some(dl_item) = dl_iter.next() {
-                if let Some(ref lp) = dl_item.local_path {
-                  self.record_cue_media_source_url(lp, &orig_url);
-                }
-                resolved_items[slot_idx] = Some(dl_item);
+            let (slots, urls, raw_atts): (Vec<_>, Vec<_>, Vec<_>) = missing.into_iter().map(|(i, a)| (i, a.0.clone(), a)).fold((Vec::new(), Vec::new(), Vec::new()), |mut acc, (i, u, a)| { acc.0.push(i); acc.1.push(u); acc.2.push(a); acc });
+            let converted = crate::protocol_cue::convert_attachments_to_media(proxy_url, cookie_header.unwrap_or_default(), &m.content, raw_atts).await;
+            let mut dl_iter = Self::cache_group_media_attachments(&app_data_dir, &ProviderId::cue(), proxy_url, cookie_header.unwrap_or_default(), converted).await.into_iter();
+            for (slot, orig_url) in slots.into_iter().zip(urls) {
+              if let Some(dl) = dl_iter.next() {
+                if let Some(ref lp) = dl.local_path { self.record_cue_media_source_url(lp, &orig_url); }
+                resolved[slot] = Some(dl);
               }
             }
-            for extra in dl_iter {
-              resolved_items.push(Some(extra));
-            }
+            resolved.extend(dl_iter.map(Some));
           }
-          resolved_items.into_iter().flatten().collect()
+          resolved.into_iter().flatten().collect()
         } else {
           let raw_media = crate::protocol_client::extract_markdown_media(&m.content);
-          if raw_media.is_empty() {
-            Vec::new()
-          } else {
-            let mut resolved_items: Vec<Option<GroupMediaAttachment>> = vec![None; raw_media.len()];
-            let mut missing_indices: Vec<usize> = Vec::new();
-            let mut to_download: Vec<GroupMediaAttachment> = Vec::new();
-            for (idx, cand) in raw_media.into_iter().enumerate() {
-              let cand_key = Self::cue_media_stable_key(&cand);
-              let reused = existing_for_msg.and_then(|ex_list| {
-                ex_list.iter().find(|ex| {
-                  Self::cue_media_stable_key(ex) == cand_key
-                    && Self::is_valid_cached_media_file(&cache_dir, ex.local_path.as_deref())
-                })
-              });
-              if let Some(hit) = reused {
-                let mut kept = cand;
-                kept.local_path = hit.local_path.clone();
-                kept.size_bytes = hit.size_bytes;
-                if kept.mime_type.is_none() {
-                  kept.mime_type = hit.mime_type.clone();
-                }
-                resolved_items[idx] = Some(kept);
-              } else {
-                missing_indices.push(idx);
-                to_download.push(cand);
-              }
-            }
-            if !to_download.is_empty() {
-              let downloaded = Self::cache_group_media_attachments(
-                &app_data_dir,
-                &ProviderId::cue(),
-                proxy_url,
-                cookie_header.unwrap_or_default(),
-                to_download,
-              )
-              .await;
-              for (slot_idx, dl_item) in missing_indices.into_iter().zip(downloaded.into_iter()) {
-                resolved_items[slot_idx] = Some(dl_item);
-              }
-            }
-            resolved_items.into_iter().flatten().collect()
+          let (mut resolved, mut miss_idx, mut to_dl) = (vec![None; raw_media.len()], Vec::new(), Vec::new());
+          for (idx, mut cand) in raw_media.into_iter().enumerate() {
+            if let Some(hit) = existing_for_msg.and_then(|ex| ex.iter().find(|e| Self::is_valid_cached_media_file(&cache_dir, e.local_path.as_deref()) && Self::cue_media_items_match(e, &cand, Some(&source_snap)))) {
+              cand.local_path = hit.local_path.clone(); cand.size_bytes = hit.size_bytes;
+              if cand.mime_type.is_none() { cand.mime_type = hit.mime_type.clone(); }
+              resolved[idx] = Some(cand);
+            } else { miss_idx.push(idx); to_dl.push(cand); }
           }
+          if !to_dl.is_empty() {
+            let dl = Self::cache_group_media_attachments(&app_data_dir, &ProviderId::cue(), proxy_url, cookie_header.unwrap_or_default(), to_dl).await;
+            for (slot, item) in miss_idx.into_iter().zip(dl) {
+              if let Some(ref lp) = item.local_path { self.record_cue_media_source_url(lp, &item.url); }
+              resolved[slot] = Some(item);
+            }
+          }
+          resolved.into_iter().flatten().collect()
         };
         prepared.push((m, media));
       }
@@ -1805,89 +1447,30 @@ impl SessionManager {
 
     let (snap_opt, notify_msg, desktop_action_target, acc_tz) = {
       let mut locked = self.inner.lock().await;
-      let Some(acc) = locked
-        .store
-        .accounts
-        .iter()
-        .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
-      else {
-        return false;
-      };
-      if acc.auth_state != AuthState::Authenticated {
-        return false;
-      }
-      if Self::is_active_cue_role_custom(acc) {
-        return false;
-      }
-      let alias = acc.alias.clone();
-      let acc_tz = acc.timezone.clone();
-      let write_cache_dir = locked.app_data_dir.join("media_cache");
-
-      let has_inflight = self
-        .direct_inflight_cancels
-        .lock()
-        .map(|m| m.keys().any(|(p, u, _)| p.is_cue() && u == uuid))
-        .unwrap_or(false);
-
-      let pos = locked.store.cue_direct_chats.iter().position(|c| {
-        c.provider_id.as_ref().unwrap_or(&ProviderId::cue()) == &key.provider_id
-          && c.account_uuid == uuid
-      });
-      let pos = match pos {
+      let Some(acc) = locked.store.accounts.iter().find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid) else { return false; };
+      if acc.auth_state != AuthState::Authenticated || Self::is_active_cue_role_custom(acc) { return false; }
+      let (alias, acc_tz, write_cache_dir) = (acc.alias.clone(), acc.timezone.clone(), locked.app_data_dir.join("media_cache"));
+      let has_inflight = self.direct_inflight_cancels.lock().map(|m| m.keys().any(|(p, u, _)| p.is_cue() && u == uuid)).unwrap_or(false);
+      let pos = match locked.store.cue_direct_chats.iter().position(|c| c.provider_id.as_ref().unwrap_or(&ProviderId::cue()) == &key.provider_id && c.account_uuid == uuid) {
         Some(p) => p,
         None => {
-          if prepared.is_empty() && thread_url.is_none() && latest_event_id.is_none() {
-            return false;
-          }
+          if prepared.is_empty() && thread_url.is_none() && latest_event_id.is_none() { return false; }
           locked.store.cue_direct_chats.push(CueDirectChatRecord {
-            provider_id: None,
-            account_uuid: uuid.to_string(),
-            thread_url: None,
-            last_remote_event_id: None,
-            active_topic_id: None,
-            active_topic_title: None,
-            archived_topics: Vec::new(),
-            messages: Vec::new(),
+            provider_id: None, account_uuid: uuid.to_string(), thread_url: None, last_remote_event_id: None,
+            active_topic_id: None, active_topic_title: None, archived_topics: Vec::new(), messages: Vec::new(),
           });
           locked.store.cue_direct_chats.len() - 1
         }
       };
-
-      // Snapshot cancelled message IDs under `self.inner` (consistent lock order: inner -> direct_task_bindings)
-      let cancelled_msg_ids: HashSet<String> = self
-        .direct_task_bindings
-        .lock()
-        .map(|m| {
-          m.iter()
-            .filter(|(_, b)| b.cancelled)
-            .map(|(k, _)| k.clone())
-            .collect()
-        })
-        .unwrap_or_default();
+      let cancelled_msg_ids: HashSet<String> = self.direct_task_bindings.lock()
+        .map(|m| m.iter().filter(|(_, b)| b.cancelled).map(|(k, _)| k.clone()).collect()).unwrap_or_default();
       let chat = &mut locked.store.cue_direct_chats[pos];
       let (dirty, notify_msg, desktop_action_target) = Self::apply_cue_remote_messages_to_chat(
-        chat,
-        &key,
-        &alias,
-        self.ui_english.load(Ordering::Relaxed),
-        &write_cache_dir,
-        has_inflight,
-        &pre_active_topic_id,
-        expected_topic_id,
-        expected_assistant_msg_id,
-        thread_url,
-        latest_event_id,
-        only_assistant_push,
-        prepared,
-        &cancelled_msg_ids,
+        chat, &key, &alias, self.ui_english.load(Ordering::Relaxed), &write_cache_dir,
+        has_inflight, &pre_active_topic_id, expected_topic_id, expected_assistant_msg_id,
+        thread_url, latest_event_id, only_assistant_push, prepared, &cancelled_msg_ids,
       );
-
-      if !dirty {
-        return false;
-      }
-      if locked.persist().is_err() {
-        return false;
-      }
+      if !dirty || locked.persist().is_err() { return false; }
       self.mark_store_dirty();
       (Some(Self::snapshot_from_locked(&locked)), notify_msg, desktop_action_target, acc_tz)
     };
