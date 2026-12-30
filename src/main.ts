@@ -997,6 +997,7 @@ type ModalMode =
       kind: "sponsors";
       category: string;
       loading: boolean;
+      itemOrder?: string[];
       error?: string;
     }
   | {
@@ -5354,6 +5355,57 @@ function getActiveWelfareSponsors(): SponsorItem[] {
   return sp.items.filter((it) => it.enabled !== false && isSponsorInSlot(it, "welfare"));
 }
 
+function shuffleArrayInPlace<T>(arr: T[]): T[] {
+  for (let i = arr.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [arr[i], arr[j]] = [arr[j], arr[i]];
+  }
+  return arr;
+}
+
+function shuffleSponsorsForDisplay(items: SponsorItem[]): SponsorItem[] {
+  if (items.length <= 1) return [...items];
+  const order = (welfareState.sponsors?.carouselOrder ?? "weight").trim().toLowerCase();
+  if (order === "random") {
+    return shuffleArrayInPlace([...items]);
+  }
+  if (order === "pinned_random") {
+    let bestIdx = 0;
+    let bestWeight = items[0].weight ?? 0;
+    for (let i = 1; i < items.length; i++) {
+      const w = items[i].weight ?? 0;
+      if (w > bestWeight) {
+        bestWeight = w;
+        bestIdx = i;
+      }
+    }
+    const pinned = items[bestIdx];
+    const rest = items.filter((_, idx) => idx !== bestIdx);
+    return [pinned, ...shuffleArrayInPlace(rest)];
+  }
+  return [...items];
+}
+
+function applySponsorItemOrder(items: SponsorItem[], itemOrder?: string[]): SponsorItem[] {
+  if (!itemOrder || itemOrder.length === 0 || items.length <= 1) return items;
+  const byId = new Map(items.map((it) => [it.id, it]));
+  const ordered: SponsorItem[] = [];
+  const used = new Set<string>();
+  for (const id of itemOrder) {
+    const found = byId.get(id);
+    if (found && !used.has(id)) {
+      ordered.push(found);
+      used.add(id);
+    }
+  }
+  for (const it of items) {
+    if (!used.has(it.id)) {
+      ordered.push(it);
+    }
+  }
+  return ordered;
+}
+
 function getActiveProxyPoolSponsors(): SponsorItem[] {
   const sp = welfareState.sponsors;
   if (!sp || !sp.enabled || !Array.isArray(sp.items) || sp.items.length === 0) return [];
@@ -6490,23 +6542,25 @@ async function refreshWelfareData(force = false, silent = true): Promise<void> {
 }
 
 async function openSponsorsModal(force = false): Promise<void> {
-  const initialItems = getActiveWelfareSponsors();
+  const initialItems = shuffleSponsorsForDisplay(getActiveWelfareSponsors());
   trackSponsorImpressions(initialItems, "welfare");
   await setModal({
     kind: "sponsors",
     category: "all",
     loading: !welfareState.loaded || force,
+    itemOrder: initialItems.map((it) => it.id),
   });
 
   if (!welfareState.loaded || force) {
     await refreshWelfareData(force, false);
     if (modal.kind === "sponsors") {
-      const nextItems = getActiveWelfareSponsors();
+      const nextItems = shuffleSponsorsForDisplay(getActiveWelfareSponsors());
       if (nextItems.length === 0) {
         await setModal({ kind: "none" });
         return;
       }
       trackSponsorImpressions(nextItems, "welfare");
+      modal.itemOrder = nextItems.map((it) => it.id);
       modal.loading = false;
       rerenderPreservingScroll();
     }
@@ -12183,7 +12237,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
   }
   if (modal.kind === "sponsors") {
     const spPayload = welfareState.sponsors;
-    const spItems = getActiveWelfareSponsors();
+    const spItems = applySponsorItemOrder(getActiveWelfareSponsors(), modal.itemOrder);
     const modalTitle = spPayload?.title || t("赞助商");
     const modalSubtitle = (spPayload?.subtitle ?? "").trim();
 
@@ -25261,11 +25315,12 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       try {
         await refreshWelfareData(true, false);
         if (modal === cur) {
-          const nextItems = getActiveWelfareSponsors();
+          const nextItems = shuffleSponsorsForDisplay(getActiveWelfareSponsors());
           if (nextItems.length === 0) {
             await setModal({ kind: "none" });
             return;
           }
+          cur.itemOrder = nextItems.map((it) => it.id);
           trackSponsorImpressions(nextItems, "welfare");
         }
       } finally {

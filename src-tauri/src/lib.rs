@@ -1,5 +1,5 @@
-#[cfg(desktop)]
 mod agent_backend;
+#[cfg(desktop)]
 mod browser_bridge;
 mod desktop_tools;
 mod doc_extract;
