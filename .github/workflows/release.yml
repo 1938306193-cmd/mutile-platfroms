@@ -1304,7 +1304,7 @@ jobs:
             --argjson mac_size "$cmac_size" \
             --arg win_url "${cbase_url}/community-windows-x64-setup.exe" \
             --arg win_sha "$cwin_sha" \
-            --argjson win_size "$win_size" \
+            --argjson win_size "$cwin_size" \
             --arg linux_url "${cbase_url}/community-linux-x64.AppImage" \
             --arg linux_sha "$clinux_sha" \
             --argjson linux_size "$clinux_size" \
