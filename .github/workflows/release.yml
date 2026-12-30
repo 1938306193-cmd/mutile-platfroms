@@ -2,7 +2,7 @@ name: Build installers
 
 on:
   push:
-    tags: ["v*"]
+    tags: ["v*", "!*-community"]
   workflow_dispatch:
     inputs:
       android_variant:
@@ -1579,7 +1579,7 @@ jobs:
             gh release edit "$COMMUNITY_RELEASE_TAG" --title "叠号社区版 $RELEASE_TAG" --notes-file "$cpub_dir/release-notes-community.txt" --latest=false
           else
             gh release create "$COMMUNITY_RELEASE_TAG" "${cfiles[@]}" \
-              --target "$SOURCE_SHA" \
+              --target "$GITHUB_SHA" \
               --latest=false \
               --title "叠号社区版 $RELEASE_TAG" \
               --notes-file "$cpub_dir/release-notes-community.txt"
