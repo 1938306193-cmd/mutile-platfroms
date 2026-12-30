@@ -1125,7 +1125,8 @@ impl SessionManager {
     if incoming.is_empty() {
       return (existing.to_vec(), false);
     }
-    let mut merged = Vec::with_capacity(incoming.len());
+    let mut merged = Vec::with_capacity(incoming.len().max(existing.len()));
+    let mut merged_keys: HashSet<(String, String, String)> = HashSet::new();
     for mut item in incoming {
       let key = Self::cue_media_stable_key(&item);
       let item_cached = Self::is_valid_cached_media_file(cache_dir, item.local_path.as_deref());
@@ -1143,7 +1144,22 @@ impl SessionManager {
           }
         }
       }
+      merged_keys.insert(key);
       merged.push(item);
+    }
+    // Preserve sibling media from `existing` on partial incoming updates, EXCEPT when
+    // preview-only image(s) are explicitly upgraded to rendered video(s).
+    let replacing_preview_images_with_video = !existing.is_empty()
+      && existing.iter().all(|e| e.kind.eq_ignore_ascii_case("image"))
+      && merged.iter().any(|m| m.kind.eq_ignore_ascii_case("video"));
+    if !replacing_preview_images_with_video {
+      for prev in existing {
+        let prev_key = Self::cue_media_stable_key(prev);
+        if !merged_keys.contains(&prev_key) {
+          merged_keys.insert(prev_key);
+          merged.push(prev.clone());
+        }
+      }
     }
     let changed = existing.len() != merged.len()
       || existing.iter().zip(merged.iter()).any(|(a, b)| {
@@ -1164,6 +1180,36 @@ impl SessionManager {
     remote_msgs: Vec<crate::protocol_cue::CueRemoteMessage>,
     latest_event_id: Option<String>,
     only_assistant_push: bool,
+  ) -> bool {
+    self
+      .merge_cue_remote_messages_in_topic(
+        app,
+        uuid,
+        cookie_header,
+        proxy_url,
+        thread_url,
+        remote_msgs,
+        latest_event_id,
+        only_assistant_push,
+        None,
+        None,
+      )
+      .await
+  }
+
+  #[allow(clippy::too_many_arguments)]
+  pub(super) async fn merge_cue_remote_messages_in_topic(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    uuid: &str,
+    cookie_header: Option<&str>,
+    proxy_url: Option<&url::Url>,
+    thread_url: Option<String>,
+    remote_msgs: Vec<crate::protocol_cue::CueRemoteMessage>,
+    latest_event_id: Option<String>,
+    only_assistant_push: bool,
+    expected_topic_id: Option<&str>,
+    expected_assistant_msg_id: Option<&str>,
   ) -> bool {
     let sync_mutex = self.acquire_cue_sync_mutex(uuid);
     let _sync_guard = sync_mutex.lock().await;
@@ -1196,6 +1242,17 @@ impl SessionManager {
         c.provider_id.as_ref().unwrap_or(&ProviderId::cue()) == &key.provider_id
           && c.account_uuid == uuid
       });
+      let pre_active_topic_id = chat_opt.and_then(|c| c.active_topic_id.clone());
+      if let Some(exp_tid) = expected_topic_id {
+        if pre_active_topic_id.as_deref() != Some(exp_tid) {
+          return false;
+        }
+      }
+      if let Some(exp_mid) = expected_assistant_msg_id {
+        if !chat_opt.is_some_and(|c| c.messages.iter().any(|m| m.id == exp_mid)) {
+          return false;
+        }
+      }
       let local_empty = chat_opt.is_none_or(|c| c.messages.is_empty());
       let min_local_ts = chat_opt.and_then(|c| {
         c.messages
@@ -1233,6 +1290,7 @@ impl SessionManager {
         min_local_ts,
         other_topic_remote_ids,
         existing_media_by_remote_id,
+        pre_active_topic_id,
       )
     };
 
@@ -1244,6 +1302,7 @@ impl SessionManager {
       min_local_ts,
       other_topic_remote_ids,
       existing_media_by_remote_id,
+      pre_active_topic_id,
     ) = precheck;
 
     let mut prepared = Vec::new();
@@ -1277,27 +1336,23 @@ impl SessionManager {
             }
           }
         }
-        let raw_media = if !m.attachments.is_empty() {
-          crate::protocol_cue::convert_attachments_to_media(
-            proxy_url,
-            cookie_header.unwrap_or_default(),
-            &m.content,
-            m.attachments.clone(),
-          )
-          .await
-        } else {
-          crate::protocol_client::extract_markdown_media(&m.content)
-        };
-        let media = if raw_media.is_empty() {
-          Vec::new()
-        } else {
-          // Per-item stable cache reuse: reuse only matching (kind, stripped_url, name) with valid file on disk;
-          // download ONLY missing or upgraded items (e.g. preview image -> video).
-          let mut resolved_items: Vec<Option<GroupMediaAttachment>> = vec![None; raw_media.len()];
-          let mut missing_indices: Vec<usize> = Vec::new();
-          let mut to_download: Vec<GroupMediaAttachment> = Vec::new();
-          for (idx, cand) in raw_media.into_iter().enumerate() {
-            let cand_key = Self::cue_media_stable_key(&cand);
+        // Pre-check local disk cache BEFORE convert_attachments_to_media so already-cached
+        // Cue images are NOT re-downloaded via fetch_media_as_data_url on every poll!
+        let media = if !m.attachments.is_empty() {
+          let mut resolved_items: Vec<Option<GroupMediaAttachment>> = vec![None; m.attachments.len()];
+          let mut missing_slots: Vec<usize> = Vec::new();
+          let mut missing_raw_atts: Vec<(String, Option<String>, Option<String>)> = Vec::new();
+          for (idx, (url, mime, name)) in m.attachments.iter().enumerate() {
+            let kind = crate::protocol_cue::classify_cue_attachment_kind(
+              url,
+              mime.as_deref(),
+              name.as_deref(),
+            )
+            .to_string();
+            let stable_url = crate::protocol_client::sanitize_url_for_mcp(url)
+              .unwrap_or_else(|| url.trim().to_string());
+            let clean_name = name.as_deref().unwrap_or("").trim().to_string();
+            let cand_key = (kind, stable_url, clean_name);
             let reused = existing_for_msg.and_then(|ex_list| {
               ex_list.iter().find(|ex| {
                 Self::cue_media_stable_key(ex) == cand_key
@@ -1305,32 +1360,83 @@ impl SessionManager {
               })
             });
             if let Some(hit) = reused {
-              let mut kept = cand;
-              kept.local_path = hit.local_path.clone();
-              kept.size_bytes = hit.size_bytes;
-              if kept.mime_type.is_none() {
-                kept.mime_type = hit.mime_type.clone();
-              }
-              resolved_items[idx] = Some(kept);
+              resolved_items[idx] = Some(hit.clone());
             } else {
-              missing_indices.push(idx);
-              to_download.push(cand);
+              missing_slots.push(idx);
+              missing_raw_atts.push((url.clone(), mime.clone(), name.clone()));
             }
           }
-          if !to_download.is_empty() {
+          if !missing_raw_atts.is_empty() {
+            let converted = crate::protocol_cue::convert_attachments_to_media(
+              proxy_url,
+              cookie_header.unwrap_or_default(),
+              &m.content,
+              missing_raw_atts,
+            )
+            .await;
             let downloaded = Self::cache_group_media_attachments(
               &app_data_dir,
               &ProviderId::cue(),
               proxy_url,
               cookie_header.unwrap_or_default(),
-              to_download,
+              converted,
             )
             .await;
-            for (slot_idx, dl_item) in missing_indices.into_iter().zip(downloaded.into_iter()) {
-              resolved_items[slot_idx] = Some(dl_item);
+            let mut dl_iter = downloaded.into_iter();
+            for slot_idx in missing_slots {
+              if let Some(dl_item) = dl_iter.next() {
+                resolved_items[slot_idx] = Some(dl_item);
+              }
+            }
+            for extra in dl_iter {
+              resolved_items.push(Some(extra));
             }
           }
           resolved_items.into_iter().flatten().collect()
+        } else {
+          let raw_media = crate::protocol_client::extract_markdown_media(&m.content);
+          if raw_media.is_empty() {
+            Vec::new()
+          } else {
+            let mut resolved_items: Vec<Option<GroupMediaAttachment>> = vec![None; raw_media.len()];
+            let mut missing_indices: Vec<usize> = Vec::new();
+            let mut to_download: Vec<GroupMediaAttachment> = Vec::new();
+            for (idx, cand) in raw_media.into_iter().enumerate() {
+              let cand_key = Self::cue_media_stable_key(&cand);
+              let reused = existing_for_msg.and_then(|ex_list| {
+                ex_list.iter().find(|ex| {
+                  Self::cue_media_stable_key(ex) == cand_key
+                    && Self::is_valid_cached_media_file(&cache_dir, ex.local_path.as_deref())
+                })
+              });
+              if let Some(hit) = reused {
+                let mut kept = cand;
+                kept.local_path = hit.local_path.clone();
+                kept.size_bytes = hit.size_bytes;
+                if kept.mime_type.is_none() {
+                  kept.mime_type = hit.mime_type.clone();
+                }
+                resolved_items[idx] = Some(kept);
+              } else {
+                missing_indices.push(idx);
+                to_download.push(cand);
+              }
+            }
+            if !to_download.is_empty() {
+              let downloaded = Self::cache_group_media_attachments(
+                &app_data_dir,
+                &ProviderId::cue(),
+                proxy_url,
+                cookie_header.unwrap_or_default(),
+                to_download,
+              )
+              .await;
+              for (slot_idx, dl_item) in missing_indices.into_iter().zip(downloaded.into_iter()) {
+                resolved_items[slot_idx] = Some(dl_item);
+              }
+            }
+            resolved_items.into_iter().flatten().collect()
+          }
         };
         prepared.push((m, media));
       }
@@ -1390,6 +1496,21 @@ impl SessionManager {
       let mut notify_msg: Option<(String, String)> = None;
       let mut desktop_action_target: Option<(String, String)> = None;
       let chat = &mut locked.store.cue_direct_chats[pos];
+      // Re-verify active topic identity under the final write lock so a topic switch
+      // during network fetch/download can NEVER cross-write messages into the wrong topic!
+      if chat.active_topic_id != pre_active_topic_id {
+        return false;
+      }
+      if let Some(exp_tid) = expected_topic_id {
+        if chat.active_topic_id.as_deref() != Some(exp_tid) {
+          return false;
+        }
+      }
+      if let Some(exp_mid) = expected_assistant_msg_id {
+        if !chat.messages.iter().any(|m| m.id == exp_mid) {
+          return false;
+        }
+      }
       if let Some(tu) = thread_url.filter(|s| !s.trim().is_empty()) {
         if chat.thread_url.as_deref() != Some(tu.as_str()) {
           chat.thread_url = Some(tu);
@@ -1468,6 +1589,10 @@ impl SessionManager {
               existing.media = merged_media;
               dirty = true;
             }
+            if existing.reply_to_id.is_none() && m.reply_to_id.is_some() {
+              existing.reply_to_id = m.reply_to_id.clone();
+              dirty = true;
+            }
             continue;
           }
 
@@ -1493,6 +1618,9 @@ impl SessionManager {
           });
           if let Some(lm) = matched_local {
             lm.remote_id = Some(m.id);
+            if lm.reply_to_id.is_none() && m.reply_to_id.is_some() {
+              lm.reply_to_id = m.reply_to_id.clone();
+            }
             if lm.status == GroupReplyStatus::Done && clean_text.len() > lm.content.trim().len() {
               lm.content = clean_text;
             }
@@ -1531,6 +1659,9 @@ impl SessionManager {
                 target.stage_label = None;
                 target.media = media;
                 target.remote_id = Some(m.id);
+                if target.reply_to_id.is_none() && m.reply_to_id.is_some() {
+                  target.reply_to_id = m.reply_to_id.clone();
+                }
                 dirty = true;
                 continue;
               }
@@ -1584,7 +1715,7 @@ impl SessionManager {
             pending_approval: None,
             remote_id: Some(m.id),
             note_actions: Vec::new(),
-            reply_to_id: None,
+            reply_to_id: m.reply_to_id.clone(),
             task: None,
           });
           dirty = true;
@@ -1657,7 +1788,7 @@ impl SessionManager {
     let Some(uuid) = normalize_uuid(raw_uuid) else {
       return Err("无效的账号 UUID".to_string());
     };
-    let in_archived_only = {
+    let (in_active_topic, expected_topic_id) = {
       let locked = self.inner.lock().await;
       locked
         .store
@@ -1667,25 +1798,40 @@ impl SessionManager {
           c.provider_id.as_ref().unwrap_or(&ProviderId::cue()) == &ProviderId::cue()
             && c.account_uuid == uuid
         })
-        .is_some_and(|c| {
-          !c.messages.iter().any(|m| m.id == assistant_msg_id)
-            && c
-              .archived_topics
-              .iter()
-              .any(|t| t.messages.iter().any(|m| m.id == assistant_msg_id))
+        .map(|c| {
+          let active = c.messages.iter().any(|m| m.id == assistant_msg_id);
+          (active, c.active_topic_id.clone())
         })
+        .unwrap_or((false, None))
     };
-    if in_archived_only {
-      // Do not query the active Cue session and pollute an archived topic task
+    if !in_active_topic {
+      // Do not query the active Cue session and pollute an archived/non-active topic task
       return Ok(false);
     }
-    self.sync_cue_direct_messages_with_result(app, &uuid).await
+    self
+      .sync_cue_direct_messages_inner(
+        app,
+        &uuid,
+        expected_topic_id.as_deref(),
+        Some(assistant_msg_id),
+      )
+      .await
   }
 
   pub async fn sync_cue_direct_messages_with_result(
     self: &Arc<Self>,
     app: &AppHandle,
     raw_uuid: &str,
+  ) -> Result<bool, String> {
+    self.sync_cue_direct_messages_inner(app, raw_uuid, None, None).await
+  }
+
+  async fn sync_cue_direct_messages_inner(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    raw_uuid: &str,
+    expected_topic_id: Option<&str>,
+    expected_assistant_msg_id: Option<&str>,
   ) -> Result<bool, String> {
     let Some(uuid) = normalize_uuid(raw_uuid) else {
       return Err("无效的账号 UUID".to_string());
@@ -1732,7 +1878,7 @@ impl SessionManager {
     {
       crate::protocol_client::ProtocolOutcome::Ok((_, thread_url, msgs, latest_id)) => {
         let changed = self
-          .merge_cue_remote_messages(
+          .merge_cue_remote_messages_in_topic(
             app,
             &uuid,
             Some(&cookie_header),
@@ -1741,6 +1887,8 @@ impl SessionManager {
             msgs,
             latest_id,
             false,
+            expected_topic_id,
+            expected_assistant_msg_id,
           )
           .await;
         Ok(changed)

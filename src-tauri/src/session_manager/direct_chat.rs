@@ -1619,6 +1619,18 @@ impl SessionManager {
   ) {
     let (snap, notify_info) = {
       let mut locked = self.inner.lock().await;
+      // Atomic cancel guard under `self.inner`: once `finalize_cancelled_direct_reply`
+      // marks this task cancelled while holding `self.inner`, no late sync/NeedsAuth
+      // writeback can overwrite the cancelled message.
+      if self
+        .direct_task_bindings
+        .lock()
+        .ok()
+        .and_then(|m| m.get(msg_id).map(|b| b.cancelled))
+        .unwrap_or(false)
+      {
+        return;
+      }
       let display_alias = locked
         .store
         .accounts
@@ -1844,6 +1856,28 @@ impl SessionManager {
     self.send_direct_message(app, "cue", raw_uuid, raw_content, None).await
   }
 
+  pub(crate) fn prune_direct_task_bindings_map(
+    map: &mut HashMap<String, DirectTaskRemoteBinding>,
+    keep_key: &str,
+    max_entries: usize,
+  ) {
+    if map.len() <= max_entries {
+      return;
+    }
+    // NEVER evict active tasks. Evict oldest inactive non-media non-cancelled chats first,
+    // then oldest inactive media tasks, keeping cancelled guards until last.
+    let mut evictable: Vec<(String, bool, bool, u64)> = map
+      .iter()
+      .filter(|(k, v)| k.as_str() != keep_key && !v.active)
+      .map(|(k, v)| (k.clone(), v.cancelled, v.is_media_task, v.created_at_ms))
+      .collect();
+    evictable.sort_by_key(|(_, cancelled, is_media, ts)| (*cancelled, *is_media, *ts));
+    let drop_n = map.len().saturating_sub(max_entries);
+    for (k, _, _, _) in evictable.into_iter().take(drop_n) {
+      map.remove(&k);
+    }
+  }
+
   pub(crate) fn record_direct_task_binding(
     &self,
     assistant_msg_id: &str,
@@ -1857,21 +1891,18 @@ impl SessionManager {
       .entry(assistant_msg_id.to_string())
       .or_insert_with(|| DirectTaskRemoteBinding {
         watermark_free: true,
+        active: true,
         created_at_ms: now_ms(),
         ..Default::default()
       });
     update(entry);
-    if map.len() > 256 {
-      let mut oldest: Vec<(String, u64)> = map
-        .iter()
-        .map(|(k, v)| (k.clone(), v.created_at_ms))
-        .collect();
-      oldest.sort_by_key(|(_, ts)| *ts);
-      let drop_n = oldest.len().saturating_sub(256);
-      for (k, _) in oldest.into_iter().take(drop_n) {
-        if k != assistant_msg_id {
-          map.remove(&k);
-        }
+    Self::prune_direct_task_bindings_map(&mut map, assistant_msg_id, 1024);
+  }
+
+  pub(crate) fn mark_direct_task_inactive(&self, assistant_msg_id: &str) {
+    if let Ok(mut map) = self.direct_task_bindings.lock() {
+      if let Some(b) = map.get_mut(assistant_msg_id) {
+        b.active = false;
       }
     }
   }
@@ -1955,7 +1986,7 @@ impl SessionManager {
       uuid: exec_uuid.clone(),
     };
     let switched_exec = exec_key != host_key;
-    let (proxy_url, bound_thread_url, existing_content, existing_media_len, existing_status, inferred_prompt) = {
+    let (proxy_url, bound_thread_url, existing_content, existing_media, existing_status, inferred_prompt, cache_dir) = {
       let locked = self.inner.lock().await;
       let acc = locked
         .store
@@ -1978,7 +2009,7 @@ impl SessionManager {
             chat_opt.and_then(|c| c.thread_url.clone())
           }
         });
-      let (cur_txt, cur_media_len, cur_status, prev_user_prompt) = chat_opt
+      let (cur_txt, cur_media, cur_status, prev_user_prompt) = chat_opt
         .and_then(|c| {
           let idx = c.messages.iter().position(|m| m.id == assistant_msg_id)?;
           let msg = &c.messages[idx];
@@ -1989,21 +2020,25 @@ impl SessionManager {
             .map(|m| m.content.clone());
           Some((
             msg.content.clone(),
-            msg.media.len(),
+            msg.media.clone(),
             msg.status,
             prev_u,
           ))
         })
-        .unwrap_or_else(|| (String::new(), 0, GroupReplyStatus::Done, None));
+        .unwrap_or_else(|| (String::new(), Vec::new(), GroupReplyStatus::Done, None));
       (
         proxy_url,
         bound_thread_url,
         cur_txt,
-        cur_media_len,
+        cur_media,
         cur_status,
         prev_user_prompt,
+        locked.app_data_dir.join("media_cache"),
       )
     };
+    let pre_missing_disk_cache = existing_media
+      .iter()
+      .any(|item| !Self::is_valid_cached_media_file(&cache_dir, item.local_path.as_deref()));
     let cookie_header = self.read_protocol_cookie_header_for_key(app, &exec_key).await?;
     if cookie_header.trim().is_empty() {
       return Err("AUTH_REQUIRED: 缺少 Muse 登录 Cookie".to_string());
@@ -2022,6 +2057,12 @@ impl SessionManager {
     let reply = match outcome {
       crate::protocol_client::ProtocolOutcome::Ok(r) => r,
       crate::protocol_client::ProtocolOutcome::NeedsAuth(msg) => {
+        if self
+          .get_direct_task_binding(assistant_msg_id)
+          .is_some_and(|b| b.cancelled)
+        {
+          return Ok(false);
+        }
         self
           .update_direct_reply(
             app,
@@ -2064,10 +2105,22 @@ impl SessionManager {
         &cookie_header,
       )
       .await;
-    let has_new_media = !cached_media.is_empty() && cached_media.len() >= existing_media_len;
+    if self
+      .get_direct_task_binding(assistant_msg_id)
+      .is_some_and(|b| b.cancelled)
+    {
+      return Ok(false);
+    }
+    let (merged_media, media_changed) =
+      Self::merge_cue_media_items(&existing_media, cached_media, &cache_dir);
+    let has_valid_merged_media = merged_media
+      .iter()
+      .any(|m| Self::is_valid_cached_media_file(&cache_dir, m.local_path.as_deref()));
+    let has_new_media = media_changed || (pre_missing_disk_cache && has_valid_merged_media);
     let has_better_text = clean_text.trim().chars().count() > existing_content.trim().chars().count()
       && !clean_text.trim().is_empty();
-    let recovered_video = cached_media.iter().any(|m| m.kind == "video") && existing_media_len == 0;
+    let recovered_video = merged_media.iter().any(|m| m.kind == "video")
+      && !existing_media.iter().any(|m| m.kind == "video");
     if !has_new_media && !has_better_text {
       return Ok(false);
     }
@@ -2081,8 +2134,8 @@ impl SessionManager {
     } else {
       None
     };
-    let next_media = if !cached_media.is_empty() {
-      Some(cached_media)
+    let next_media = if has_new_media {
+      Some(merged_media)
     } else {
       None
     };
@@ -2116,13 +2169,14 @@ impl SessionManager {
     Ok(true)
   }
 
-  pub async fn sync_direct_task_from_remote(
+  pub async fn sync_direct_task_from_remote_with_binding(
     self: &Arc<Self>,
     app: &AppHandle,
     provider_id: &ProviderId,
     raw_uuid: &str,
     assistant_msg_id: &str,
     prompt_hint: Option<&str>,
+    fallback_bound_thread_url: Option<&str>,
   ) -> Result<bool, String> {
     if self
       .get_direct_task_binding(assistant_msg_id)
@@ -2142,7 +2196,13 @@ impl SessionManager {
     }
     if provider_id.is_xiaodou() {
       return self
-        .sync_xiaodou_direct_task_from_remote(app, provider_id, raw_uuid, assistant_msg_id)
+        .sync_xiaodou_direct_task_from_remote(
+          app,
+          provider_id,
+          raw_uuid,
+          assistant_msg_id,
+          fallback_bound_thread_url,
+        )
         .await;
     }
     Ok(false)
@@ -2165,6 +2225,7 @@ impl SessionManager {
     provider_id: &ProviderId,
     raw_uuid: &str,
     assistant_msg_id: &str,
+    fallback_bound_thread_url: Option<&str>,
   ) -> Result<bool, String> {
     let binding = self.get_direct_task_binding(assistant_msg_id);
     if binding.as_ref().is_some_and(|b| b.cancelled) {
@@ -2176,17 +2237,29 @@ impl SessionManager {
       uuid: uuid.clone(),
     };
     let prefer_watermark_free = binding.as_ref().map(|b| b.watermark_free).unwrap_or(true);
-    let task_bound_thread_url = binding.as_ref().and_then(|b| b.remote_thread_url.clone());
+    // P0 task isolation: NEVER fall back to chat.thread_url! Require an explicit
+    // per-task remote binding (from direct_task_bindings or per-task MCP record).
+    let target_thread_url = binding
+      .as_ref()
+      .and_then(|b| b.remote_thread_url.clone())
+      .or_else(|| {
+        fallback_bound_thread_url
+          .map(str::trim)
+          .filter(|s| !s.is_empty())
+          .map(ToString::to_string)
+      });
+    let Some(ref target_thread_url) = target_thread_url else {
+      return Ok(false);
+    };
+    let expected_cid = binding
+      .as_ref()
+      .and_then(|b| b.remote_conversation_id.clone())
+      .or_else(|| crate::protocol_xiaodou::parse_xiaodou_conv_id_from_thread_url(target_thread_url));
+    let Some(ref expected_cid) = expected_cid else {
+      return Ok(false);
+    };
 
-    let (
-      proxy_url,
-      fallback_chat_thread_url,
-      existing_content,
-      existing_media_len,
-      existing_has_uncached,
-      existing_status,
-      is_still_inflight,
-    ) = {
+    let (proxy_url, existing_content, existing_media, existing_status, cache_dir) = {
       let locked = self.inner.lock().await;
       let acc = locked
         .store
@@ -2199,65 +2272,32 @@ impl SessionManager {
         c.provider_id.as_ref().unwrap_or(&ProviderId::cue()) == &key.provider_id
           && c.account_uuid == key.uuid
       });
-      let (thread_url, msg_opt) = match chat_opt {
-        Some(chat) => {
-          if let Some(m) = chat.messages.iter().find(|m| m.id == assistant_msg_id) {
-            (chat.thread_url.clone(), Some(m))
-          } else if let Some(topic) = chat
-            .archived_topics
-            .iter()
-            .find(|t| t.messages.iter().any(|m| m.id == assistant_msg_id))
-          {
-            (
-              topic.thread_url.clone(),
-              topic.messages.iter().find(|m| m.id == assistant_msg_id),
-            )
-          } else {
-            (None, None)
-          }
-        }
-        None => (None, None),
-      };
-      let (cur_txt, cur_media_len, cur_uncached, cur_status) = msg_opt
-        .map(|m| {
-          (
-            m.content.clone(),
-            m.media.len(),
-            m.media.iter().any(|item| item.local_path.is_none()),
-            m.status,
-          )
-        })
-        .unwrap_or_else(|| (String::new(), 0, false, GroupReplyStatus::Done));
-      let inflight = matches!(
-        cur_status,
-        GroupReplyStatus::Queued
-          | GroupReplyStatus::Sending
-          | GroupReplyStatus::Streaming
-          | GroupReplyStatus::Reconciling
-      );
+      let msg_opt = chat_opt.and_then(|chat| {
+        chat
+          .messages
+          .iter()
+          .find(|m| m.id == assistant_msg_id)
+          .or_else(|| {
+            chat
+              .archived_topics
+              .iter()
+              .find_map(|t| t.messages.iter().find(|m| m.id == assistant_msg_id))
+          })
+      });
+      let (cur_txt, cur_media, cur_status) = msg_opt
+        .map(|m| (m.content.clone(), m.media.clone(), m.status))
+        .unwrap_or_else(|| (String::new(), Vec::new(), GroupReplyStatus::Done));
       (
         proxy_url,
-        thread_url,
         cur_txt,
-        cur_media_len,
-        cur_uncached,
+        cur_media,
         cur_status,
-        inflight,
+        locked.app_data_dir.join("media_cache"),
       )
     };
-
-    // P0 task isolation: NEVER fall back to an unrelated previous chat thread_url when
-    // a tracked task has not yet received its own remote_conversation_id binding!
-    let effective_thread_url = if let Some(ref bound) = task_bound_thread_url {
-      Some(bound.clone())
-    } else if binding.is_some() || is_still_inflight {
-      return Ok(false);
-    } else {
-      fallback_chat_thread_url
-    };
-    let Some(ref target_thread_url) = effective_thread_url else {
-      return Ok(false);
-    };
+    let pre_missing_disk_cache = existing_media
+      .iter()
+      .any(|item| !Self::is_valid_cached_media_file(&cache_dir, item.local_path.as_deref()));
 
     let cookie_header = self.read_xiaodou_cookie_header_for_key(app, &key).await?;
     if cookie_header.trim().is_empty() {
@@ -2274,6 +2314,12 @@ impl SessionManager {
     let reply = match outcome {
       crate::protocol_client::ProtocolOutcome::Ok(r) => r,
       crate::protocol_client::ProtocolOutcome::NeedsAuth(msg) => {
+        if self
+          .get_direct_task_binding(assistant_msg_id)
+          .is_some_and(|b| b.cancelled)
+        {
+          return Ok(false);
+        }
         let clean_msg = crate::protocol_client::redact_sensitive_text(&msg);
         self
           .update_direct_reply(
@@ -2299,19 +2345,22 @@ impl SessionManager {
         return Err(crate::protocol_client::redact_sensitive_text(&approval.summary));
       }
     };
-    // Verify task wasn't cancelled and remote conv_id still matches this task's binding
+    // Verify task wasn't cancelled and remote conv_id strictly matches this task's binding
     if let Some(latest_bind) = self.get_direct_task_binding(assistant_msg_id) {
       if latest_bind.cancelled {
         return Ok(false);
       }
-      if let (Some(ref expected_cid), Some(ref got_url)) =
-        (&latest_bind.remote_conversation_id, &reply.thread_url)
-      {
-        if let Some(got_cid) = crate::protocol_xiaodou::parse_xiaodou_conv_id_from_thread_url(got_url) {
-          if got_cid != *expected_cid {
-            return Ok(false);
-          }
+      if let Some(ref bound_cid) = latest_bind.remote_conversation_id {
+        if bound_cid != expected_cid {
+          return Ok(false);
         }
+      }
+    }
+    if let Some(ref got_url) = reply.thread_url {
+      if crate::protocol_xiaodou::parse_xiaodou_conv_id_from_thread_url(got_url).as_deref()
+        != Some(expected_cid.as_str())
+      {
+        return Ok(false);
       }
     }
     let (clean_text, cached_media) = self
@@ -2323,8 +2372,19 @@ impl SessionManager {
         &cookie_header,
       )
       .await;
-    // Re-check current state inside lock to avoid overwriting fresher media with stale snapshot
-    let (latest_content, latest_media_len, latest_has_uncached, latest_status) = {
+    // Re-check cancellation AFTER media downloads (atomic check also enforced inside update_direct_reply)
+    if let Some(latest_bind) = self.get_direct_task_binding(assistant_msg_id) {
+      if latest_bind.cancelled {
+        return Ok(false);
+      }
+      if let Some(ref bound_cid) = latest_bind.remote_conversation_id {
+        if bound_cid != expected_cid {
+          return Ok(false);
+        }
+      }
+    }
+    // Re-check current state inside lock using per-item merge + real disk validation
+    let (latest_content, latest_media, latest_status) = {
       let locked = self.inner.lock().await;
       locked
         .store
@@ -2344,21 +2404,20 @@ impl SessionManager {
                 .find_map(|t| t.messages.iter().find(|m| m.id == assistant_msg_id))
             })
         })
-        .map(|m| {
-          (
-            m.content.clone(),
-            m.media.len(),
-            m.media.iter().any(|item| item.local_path.is_none()),
-            m.status,
-          )
-        })
-        .unwrap_or((existing_content, existing_media_len, existing_has_uncached, existing_status))
+        .map(|m| (m.content.clone(), m.media.clone(), m.status))
+        .unwrap_or((existing_content, existing_media, existing_status))
     };
 
-    let has_new_media = !cached_media.is_empty()
-      && (cached_media.len() > latest_media_len
-        || (latest_has_uncached && cached_media.iter().any(|m| m.local_path.is_some()))
-        || latest_media_len == 0);
+    let (merged_media, media_changed) =
+      Self::merge_cue_media_items(&latest_media, cached_media, &cache_dir);
+    let latest_missing_disk = pre_missing_disk_cache
+      || latest_media
+        .iter()
+        .any(|item| !Self::is_valid_cached_media_file(&cache_dir, item.local_path.as_deref()));
+    let has_valid_merged_media = merged_media
+      .iter()
+      .any(|m| Self::is_valid_cached_media_file(&cache_dir, m.local_path.as_deref()));
+    let has_new_media = media_changed || (latest_missing_disk && has_valid_merged_media);
     let clean_trimmed = clean_text.trim();
     let replaces_placeholder =
       !clean_trimmed.is_empty() && Self::is_progress_placeholder_text(&latest_content);
@@ -2374,7 +2433,7 @@ impl SessionManager {
       None
     };
     let next_media = if has_new_media {
-      Some(cached_media)
+      Some(merged_media)
     } else {
       None
     };
@@ -2836,6 +2895,9 @@ impl SessionManager {
         );
       }
       let active_topic_id = locked.store.cue_direct_chats[pos].active_topic_id.clone();
+      let is_media_task = gen_options
+        .as_ref()
+        .is_some_and(|o| o.is_video_task() || o.is_image_task());
       self.record_direct_task_binding(&assistant_id, |b| {
         b.executed_provider_id = Some(key.provider_id.clone());
         b.executed_account_uuid = Some(uuid.clone());
@@ -2844,6 +2906,8 @@ impl SessionManager {
           .and_then(|o| o.watermark_free)
           .unwrap_or(true);
         b.topic_id = active_topic_id;
+        b.is_media_task = is_media_task;
+        b.active = true;
         b.created_at_ms = now;
         // For Doubao video tasks, NEVER inherit a previous task's thread_url; wait for fresh ACK
         if !(key.provider_id.is_xiaodou()
@@ -4119,6 +4183,14 @@ impl SessionManager {
                     effective_cookie_header = next_cookie;
                     switched_from_alias = Some(orig_alias.clone());
                     switched_to_alias = Some(next_alias);
+                    // Record executing account IMMEDIATELY before sending so active sync
+                    // during generation never queries the original pre-switch Muse account!
+                    mgr.record_direct_task_binding(&assistant_msg_id, |b| {
+                      b.executed_provider_id = Some(effective_key.provider_id.clone());
+                      b.executed_account_uuid = Some(effective_key.uuid.clone());
+                      b.executed_account_alias = switched_to_alias.clone();
+                      b.remote_thread_url = None;
+                    });
                   }
                 }
               }
@@ -4223,6 +4295,13 @@ impl SessionManager {
               effective_cookie_header = next_cookie;
               switched_from_alias = Some(orig_alias.clone());
               switched_to_alias = Some(next_alias);
+              // Record switched executing account IMMEDIATELY before retry send
+              mgr.record_direct_task_binding(&assistant_msg_id, |b| {
+                b.executed_provider_id = Some(effective_key.provider_id.clone());
+                b.executed_account_uuid = Some(effective_key.uuid.clone());
+                b.executed_account_alias = switched_to_alias.clone();
+                b.remote_thread_url = None;
+              });
               muse_res = mgr
                 .send_muse_protocol_with_tracking(
                   &effective_key,
@@ -4534,6 +4613,7 @@ impl SessionManager {
             }
           }
           let final_reply_copy = reply.text.clone();
+          let has_media_output = media.as_ref().is_some_and(|m| !m.is_empty());
           mgr.record_direct_task_binding(&assistant_msg_id, |b| {
             b.executed_provider_id = Some(effective_key.provider_id.clone());
             b.executed_account_uuid = Some(effective_key.uuid.clone());
@@ -4546,6 +4626,9 @@ impl SessionManager {
                 b.remote_conversation_id =
                   crate::protocol_xiaodou::parse_xiaodou_conv_id_from_thread_url(tu);
               }
+            }
+            if !b.is_media_task || has_media_output {
+              b.active = false;
             }
           });
           mgr
@@ -4637,6 +4720,8 @@ impl SessionManager {
             mgr.stop_cue_realtime_listener(&key.uuid);
           }
           mgr
+            .mark_direct_task_inactive(&assistant_msg_id);
+          mgr
             .update_direct_reply(
               &app_handle,
               &key.provider_id,
@@ -4702,6 +4787,7 @@ impl SessionManager {
           }
         }
         crate::protocol_client::ProtocolOutcome::FallbackWebView(msg) => {
+          mgr.mark_direct_task_inactive(&assistant_msg_id);
           mgr
             .update_direct_reply(
               &app_handle,
@@ -4743,11 +4829,14 @@ impl SessionManager {
     key: &AccountKey,
     msg_id: &str,
   ) -> ManagerSnapshot {
-    self.record_direct_task_binding(msg_id, |b| {
-      b.cancelled = true;
-    });
     let snap = {
       let mut locked = self.inner.lock().await;
+      // Set cancelled flag WHILE holding `self.inner` so it is strictly serialized with
+      // `update_direct_reply` and late sync writebacks cannot race past cancellation.
+      self.record_direct_task_binding(msg_id, |b| {
+        b.cancelled = true;
+        b.active = false;
+      });
       let mut sync_cancel_msg: Option<(crate::storage::GroupChatMessage, Option<String>)> = None;
       if let Some(chat) = locked.store.cue_direct_chats.iter_mut().find(|c| {
         c.provider_id.as_ref().unwrap_or(&ProviderId::cue()) == &key.provider_id

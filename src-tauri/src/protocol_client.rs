@@ -121,7 +121,11 @@ impl DirectGenerationOptions {
 
   pub fn format_prompt_for_natural_video_provider(&self, prompt: &str) -> String {
     let trimmed = prompt.trim();
-    if !self.is_video_task() && self.duration_secs.is_none() && self.normalized_aspect_ratio().is_none() {
+    if !self.is_video_task()
+      && !self.is_image_task()
+      && self.duration_secs.is_none()
+      && self.normalized_aspect_ratio().is_none()
+    {
       return trimmed.to_string();
     }
     let mut hints = Vec::new();
@@ -137,12 +141,31 @@ impl DirectGenerationOptions {
     }
     if let Some(model) = self.video_model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
       if !trimmed.to_ascii_lowercase().contains(&model.to_ascii_lowercase()) {
-        hints.push(format!("视频模型 {model}"));
+        let label = if self.is_image_task() { "模型" } else { "视频模型" };
+        hints.push(format!("{label} {model}"));
       }
     }
-    let has_video_verb = trimmed.contains("视频") || trimmed.to_ascii_lowercase().contains("video");
-    let base = if self.is_video_task() && !has_video_verb {
-      format!("请生成一段视频：{trimmed}")
+    let lower = trimmed.to_ascii_lowercase();
+    let base = if self.is_video_task() {
+      let has_video_verb = trimmed.contains("视频") || lower.contains("video");
+      if !has_video_verb {
+        format!("请生成一段视频：{trimmed}")
+      } else {
+        trimmed.to_string()
+      }
+    } else if self.is_image_task() {
+      let has_image_verb = trimmed.contains("图片")
+        || trimmed.contains("画一")
+        || trimmed.contains("生成图")
+        || trimmed.contains("生图")
+        || lower.contains("image")
+        || lower.contains("draw")
+        || lower.contains("picture");
+      if !has_image_verb {
+        format!("请生成一张图片：{trimmed}")
+      } else {
+        trimmed.to_string()
+      }
     } else {
       trimmed.to_string()
     };
@@ -432,7 +455,7 @@ fn is_sensitive_param_key(key: &str) -> bool {
     || low.contains("password")
 }
 
-fn redact_urls_in_text(input: &str) -> String {
+fn redact_urls_in_text(input: &str, strip_all_query: bool) -> String {
   let mut out = String::with_capacity(input.len());
   let mut cursor = 0usize;
   let bytes = input.as_bytes();
@@ -454,7 +477,9 @@ fn redact_urls_in_text(input: &str) -> String {
     let url_rest = &input[url_start..];
     let url_len = url_rest
       .find(|c: char| {
-        c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | ')' | ']' | '}' | ',')
+        c.is_whitespace()
+          || !c.is_ascii()
+          || matches!(c, '"' | '\'' | '`' | '<' | '>' | ')' | ']' | '}' | ',')
       })
       .unwrap_or(url_rest.len());
     let candidate = &url_rest[..url_len];
@@ -465,26 +490,55 @@ fn redact_urls_in_text(input: &str) -> String {
         let _ = parsed.set_username("redacted");
         let _ = parsed.set_password(None);
       }
-      if has_query {
-        let pairs: Vec<(String, String)> = parsed
-          .query_pairs()
-          .map(|(k, v)| {
-            if is_sensitive_param_key(&k) {
-              (k.into_owned(), "<redacted>".to_string())
-            } else {
-              (k.into_owned(), v.into_owned())
-            }
-          })
-          .collect();
+      if strip_all_query {
         parsed.set_query(None);
-        {
-          let mut qp = parsed.query_pairs_mut();
-          for (k, v) in pairs {
-            qp.append_pair(&k, &v);
+        parsed.set_fragment(None);
+        out.push_str(parsed.as_str());
+        if has_query {
+          out.push_str("?<redacted>");
+        }
+      } else {
+        if has_query {
+          let pairs: Vec<(String, String)> = parsed
+            .query_pairs()
+            .map(|(k, v)| {
+              if is_sensitive_param_key(&k) {
+                (k.into_owned(), "<redacted>".to_string())
+              } else {
+                (k.into_owned(), v.into_owned())
+              }
+            })
+            .collect();
+          parsed.set_query(None);
+          {
+            let mut qp = parsed.query_pairs_mut();
+            for (k, v) in pairs {
+              qp.append_pair(&k, &v);
+            }
           }
         }
+        out.push_str(parsed.as_str());
       }
-      out.push_str(parsed.as_str());
+    } else if strip_all_query {
+      // Malformed URL fallback: still strip credentials, query string, and fragment
+      let without_frag = candidate.split('#').next().unwrap_or(candidate);
+      let (base, had_q) = match without_frag.split_once('?') {
+        Some((b, _)) => (b, true),
+        None => (without_frag, false),
+      };
+      let masked_base = if let Some((scheme, rest_after)) = base.split_once("://") {
+        if let Some((_, host_part)) = rest_after.split_once('@') {
+          format!("{scheme}://redacted@{host_part}")
+        } else {
+          base.to_string()
+        }
+      } else {
+        base.to_string()
+      };
+      out.push_str(&masked_base);
+      if had_q {
+        out.push_str("?<redacted>");
+      }
     } else {
       out.push_str(candidate);
     }
@@ -676,7 +730,7 @@ pub fn redact_sensitive_text(raw: &str) -> String {
   if raw.is_empty() {
     return String::new();
   }
-  let pass1 = redact_urls_in_text(raw);
+  let pass1 = redact_urls_in_text(raw, true);
   redact_kv_secrets_in_text(&pass1)
 }
 
@@ -1463,11 +1517,23 @@ mod tests {
     // Strict aspect ratio validation
     assert!(DirectGenerationOptions::validate_aspect_ratio("invalid-ratio").is_err());
     assert_eq!(DirectGenerationOptions::validate_aspect_ratio("auto").unwrap(), None);
+
+    // Image task prompt enrichment
+    let img_opts = DirectGenerationOptions {
+      task_type: Some("image".to_string()),
+      video_model: None,
+      duration_secs: None,
+      aspect_ratio: Some("9:16".to_string()),
+      watermark_free: None,
+    };
+    let enriched_img = img_opts.format_prompt_for_natural_video_provider("一只在樱花树下的白猫");
+    assert!(enriched_img.starts_with("请生成一张图片："));
+    assert!(enriched_img.contains("画幅比例 9:16"));
   }
 
   #[test]
   fn redact_sensitive_text_and_sanitize_url_strip_signatures_and_credentials() {
-    let signed = "https://private-us-east-1.manuscdn.com/sessionFile/abc/video.mp4?Policy=eyJzdGF0ZW1lbnQiOiJ4In0_&Key-Pair-Id=K2QY5QTL8&Signature=SECRET_SIG";
+    let signed = "https://private-us-east-1.manuscdn.com/sessionFile/abc/video.mp4?Policy=eyJzdGF0ZW1lbnQiOiJ4In0_&Key-Pair-Id=K2QY5QTL8&Signature=SECRET_SIG&custom_cdn_auth=CDN_OPAQUE_999";
     assert_eq!(
       sanitize_url_for_mcp(signed).as_deref(),
       Some("https://private-us-east-1.manuscdn.com/sessionFile/abc/video.mp4")
@@ -1480,6 +1546,7 @@ mod tests {
     let clean = redact_sensitive_text(&noisy);
     assert!(!clean.contains("superpass"));
     assert!(!clean.contains("SECRET_SIG"));
+    assert!(!clean.contains("CDN_OPAQUE_999"));
     assert!(!clean.contains("eyJzdGF0ZW1lbnQi"));
     assert!(!clean.contains("K2QY5QTL8"));
     assert!(!clean.contains("tok_live_999"));

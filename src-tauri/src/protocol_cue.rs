@@ -1031,6 +1031,7 @@ pub struct CueRemoteMessage {
   pub content: String,
   pub created_at_ms: u64,
   pub attachments: Vec<(String, Option<String>, Option<String>)>,
+  pub reply_to_id: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -1387,7 +1388,7 @@ fn cue_should_send_cookie(target_url: &str) -> bool {
   crate::protocol_client::is_provider_first_party_media_url(&crate::providers::ProviderId::cue(), target_url)
 }
 
-fn classify_cue_attachment_kind(
+pub(crate) fn classify_cue_attachment_kind(
   url: &str,
   mime: Option<&str>,
   name: Option<&str>,
@@ -2219,17 +2220,97 @@ pub async fn send_and_stream_reply_with_meta(
   })
 }
 
+fn extract_cue_reply_to_id(map: &serde_json::Map<String, Value>) -> Option<String> {
+  for key in [
+    "replyToEventId",
+    "replyToId",
+    "reply_to_id",
+    "replyTo",
+    "parentEventId",
+    "parentId",
+    "parent_id",
+    "inReplyTo",
+    "in_reply_to",
+    "triggerEventId",
+    "sourceEventId",
+  ] {
+    if let Some(s) = map
+      .get(key)
+      .and_then(|v| v.as_str())
+      .map(str::trim)
+      .filter(|s| !s.is_empty())
+    {
+      return Some(s.to_string());
+    }
+  }
+  None
+}
+
+fn find_turn_user_event_id(node: &Value) -> Option<String> {
+  match node {
+    Value::Object(map) => {
+      for key in ["userEventId", "userMessageId", "requestEventId", "triggerEventId"] {
+        if let Some(s) = map
+          .get(key)
+          .and_then(|v| v.as_str())
+          .map(str::trim)
+          .filter(|s| !s.is_empty())
+        {
+          return Some(s.to_string());
+        }
+      }
+      if map.get("type").and_then(|v| v.as_str()) == Some("chat")
+        && map.get("sender").and_then(|v| v.as_str()) == Some("user")
+      {
+        if let Some(id) = map
+          .get("id")
+          .and_then(|v| v.as_str())
+          .map(str::trim)
+          .filter(|s| !s.is_empty())
+        {
+          return Some(id.to_string());
+        }
+      }
+      for key in ["events", "event", "items", "blocks"] {
+        if let Some(child) = map.get(key) {
+          if let Some(found) = find_turn_user_event_id(child) {
+            return Some(found);
+          }
+        }
+      }
+      None
+    }
+    Value::Array(arr) => {
+      for item in arr {
+        if let Some(found) = find_turn_user_event_id(item) {
+          return Some(found);
+        }
+      }
+      None
+    }
+    _ => None,
+  }
+}
+
 fn scan_session_view_node(
   node: &Value,
   msgs: &mut BTreeMap<String, CueRemoteMessage>,
   latest_event_id: &mut Option<String>,
   latest_ts: &mut u64,
   pending_parent: bool,
+  inherited_turn_reply_to: Option<&str>,
 ) {
   match node {
     Value::Array(arr) => {
       for item in arr {
-        scan_session_view_node(item, msgs, latest_event_id, latest_ts, pending_parent);
+        scan_session_view_node(
+          item,
+          msgs,
+          latest_event_id,
+          latest_ts,
+          pending_parent,
+          inherited_turn_reply_to,
+        );
       }
     }
     Value::Object(map) => {
@@ -2273,6 +2354,15 @@ fn scan_session_view_node(
           if !hidden {
             let content = extract_event_content(map);
             let attachments = extract_event_attachments(map);
+            let reply_to_id = if role_str == "assistant" {
+              extract_cue_reply_to_id(map).or_else(|| {
+                inherited_turn_reply_to
+                  .filter(|r| *r != id)
+                  .map(ToString::to_string)
+              })
+            } else {
+              None
+            };
             if !content.trim().is_empty() || !attachments.is_empty() {
               let replace = match msgs.get(id) {
                 None => true,
@@ -2280,9 +2370,13 @@ fn scan_session_view_node(
                   content.len() > prev.content.len()
                     || attachments.len() > prev.attachments.len()
                     || ev_ts > prev.created_at_ms
+                    || (prev.reply_to_id.is_none() && reply_to_id.is_some())
                 }
               };
               if replace {
+                let kept_reply_to = reply_to_id.or_else(|| {
+                  msgs.get(id).and_then(|prev| prev.reply_to_id.clone())
+                });
                 msgs.insert(
                   id.to_string(),
                   CueRemoteMessage {
@@ -2291,6 +2385,7 @@ fn scan_session_view_node(
                     content,
                     created_at_ms: ev_ts,
                     attachments,
+                    reply_to_id: kept_reply_to,
                   },
                 );
               }
@@ -2299,8 +2394,46 @@ fn scan_session_view_node(
         }
       }
       for (k, v) in map {
-        if k == "turns" || k == "events" || k == "event" || k == "blocks" || k == "items" || k == "page" || k == "result" || k == "results" {
-          scan_session_view_node(v, msgs, latest_event_id, latest_ts, is_pending);
+        if k == "turns" {
+          if let Some(turns_arr) = v.as_array() {
+            for turn_node in turns_arr {
+              let turn_user_id = find_turn_user_event_id(turn_node);
+              scan_session_view_node(
+                turn_node,
+                msgs,
+                latest_event_id,
+                latest_ts,
+                is_pending,
+                turn_user_id.as_deref().or(inherited_turn_reply_to),
+              );
+            }
+          } else {
+            let turn_user_id = find_turn_user_event_id(v);
+            scan_session_view_node(
+              v,
+              msgs,
+              latest_event_id,
+              latest_ts,
+              is_pending,
+              turn_user_id.as_deref().or(inherited_turn_reply_to),
+            );
+          }
+        } else if k == "events"
+          || k == "event"
+          || k == "blocks"
+          || k == "items"
+          || k == "page"
+          || k == "result"
+          || k == "results"
+        {
+          scan_session_view_node(
+            v,
+            msgs,
+            latest_event_id,
+            latest_ts,
+            is_pending,
+            inherited_turn_reply_to,
+          );
         }
       }
     }
@@ -2312,7 +2445,7 @@ pub fn parse_session_view_messages(root: &Value) -> (Vec<CueRemoteMessage>, Opti
   let mut by_id: BTreeMap<String, CueRemoteMessage> = BTreeMap::new();
   let mut latest_event_id: Option<String> = None;
   let mut latest_ts: u64 = 0;
-  scan_session_view_node(root, &mut by_id, &mut latest_event_id, &mut latest_ts, false);
+  scan_session_view_node(root, &mut by_id, &mut latest_event_id, &mut latest_ts, false, None);
   let mut list: Vec<CueRemoteMessage> = by_id.into_values().collect();
   list.sort_by(|a, b| {
     a.created_at_ms
@@ -2481,7 +2614,7 @@ pub async fn run_cue_session_listener(
               if let Some(id) = acc.last_event_id.as_ref() {
                 latest_id = Some(id.clone());
               }
-              scan_session_view_node(&payload, &mut direct_msgs, &mut latest_id, &mut latest_ts, false);
+              scan_session_view_node(&payload, &mut direct_msgs, &mut latest_id, &mut latest_ts, false, None);
 
               let mut out_batch: Vec<CueRemoteMessage> = Vec::new();
               for (_, msg) in direct_msgs {
@@ -2508,6 +2641,7 @@ pub async fn run_cue_session_listener(
                         content: clean.to_string(),
                         created_at_ms: delta_ts.get(id).copied().unwrap_or_else(now_ms),
                         attachments: Vec::new(),
+                        reply_to_id: None,
                       });
                     }
                   }

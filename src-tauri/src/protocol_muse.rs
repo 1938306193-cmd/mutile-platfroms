@@ -9604,6 +9604,75 @@ async fn send_on_connected_muse(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn extract_muse_user_entry_text(entry: &Value) -> String {
+  let payload = entry.get("payload").unwrap_or(entry);
+  entry
+    .get("display_text")
+    .and_then(extract_muse_value_text)
+    .or_else(|| payload.get("display_text").and_then(extract_muse_value_text))
+    .or_else(|| entry.get("content").and_then(extract_muse_value_text))
+    .or_else(|| payload.get("content").and_then(extract_muse_value_text))
+    .or_else(|| entry.get("text").and_then(extract_muse_value_text))
+    .or_else(|| payload.get("text").and_then(extract_muse_value_text))
+    .unwrap_or_default()
+}
+
+fn select_muse_history_turn_entries<'a>(
+  all_entries: &'a [&'a Value],
+  clean_hint: Option<&str>,
+) -> Option<Vec<&'a Value>> {
+  let hint_prefix: String = clean_hint
+    .map(|h| h.chars().take(48).collect())
+    .unwrap_or_default();
+
+  let mut chosen_user_idx: Option<usize> = None;
+  if !hint_prefix.is_empty() {
+    for (idx, entry) in all_entries.iter().enumerate().rev() {
+      if history_entry_role(entry) == "user" {
+        let user_txt = extract_muse_user_entry_text(entry);
+        let u_trim = user_txt.trim();
+        if !u_trim.is_empty()
+          && (u_trim.contains(&hint_prefix)
+            || (u_trim.chars().count() >= 6 && hint_prefix.contains(u_trim)))
+        {
+          chosen_user_idx = Some(idx);
+          break;
+        }
+      }
+    }
+  }
+  if chosen_user_idx.is_none() {
+    if !hint_prefix.is_empty() {
+      return None;
+    }
+    chosen_user_idx = all_entries
+      .iter()
+      .enumerate()
+      .rev()
+      .find(|(_, e)| history_entry_role(e) == "user")
+      .map(|(i, _)| i);
+  }
+
+  let turn_entries: Vec<&Value> = match chosen_user_idx {
+    Some(ui) => all_entries[ui + 1..]
+      .iter()
+      .copied()
+      .take_while(|e| history_entry_role(e) != "user")
+      .filter(|e| {
+        history_entry_role(e) == "assistant" || muse_event_name(e) == "delta.presentation"
+      })
+      .collect(),
+    None => all_entries
+      .iter()
+      .copied()
+      .filter(|e| {
+        history_entry_role(e) == "assistant" || muse_event_name(e) == "delta.presentation"
+      })
+      .collect(),
+  };
+  Some(turn_entries)
+}
+
 pub async fn fetch_latest_muse_history_reply(
   proxy_url: Option<&url::Url>,
   cookie_header: &str,
@@ -9642,46 +9711,10 @@ pub async fn fetch_latest_muse_history_reply(
 
   let all_entries = muse_history_entries_sorted(&hist_val);
   let clean_hint = prompt_hint.map(str::trim).filter(|s| !s.is_empty());
-  let hint_prefix: String = clean_hint
-    .map(|h| h.chars().take(48).collect())
-    .unwrap_or_default();
-
-  let mut chosen_user_idx: Option<usize> = None;
-  if !hint_prefix.is_empty() {
-    for (idx, entry) in all_entries.iter().enumerate().rev() {
-      if history_entry_role(entry) == "user" {
-        let user_txt = extract_muse_reply_text_from_entries(&[*entry]);
-        if user_txt.contains(&hint_prefix) || hint_prefix.contains(user_txt.trim()) {
-          chosen_user_idx = Some(idx);
-          break;
-        }
-      }
-    }
-  }
-  if chosen_user_idx.is_none() {
-    chosen_user_idx = all_entries
-      .iter()
-      .enumerate()
-      .rev()
-      .find(|(_, e)| history_entry_role(e) == "user")
-      .map(|(i, _)| i);
-  }
-
-  let turn_entries: Vec<&Value> = match chosen_user_idx {
-    Some(ui) => all_entries[ui + 1..]
-      .iter()
-      .copied()
-      .filter(|e| {
-        history_entry_role(e) == "assistant" || muse_event_name(e) == "delta.presentation"
-      })
-      .collect(),
-    None => all_entries
-      .iter()
-      .copied()
-      .filter(|e| {
-        history_entry_role(e) == "assistant" || muse_event_name(e) == "delta.presentation"
-      })
-      .collect(),
+  let Some(turn_entries) = select_muse_history_turn_entries(&all_entries, clean_hint) else {
+    return ProtocolOutcome::FallbackWebView(
+      "未在 Muse 会话历史中匹配到对应提示词轮次，已跳过跨轮补拉".to_string(),
+    );
   };
 
   let now = Instant::now();
@@ -13089,5 +13122,24 @@ mod tests {
     assert!(!muse_text_promises_async_media(
       "不要生成视频了，我只是先问问方案。"
     ));
+  }
+
+  #[test]
+  fn select_muse_history_turn_entries_prevents_cross_turn_bleed_and_empty_user_match() {
+    let e_u1 = serde_json::json!({ "role": "user", "text": "生成第一段橘猫视频" });
+    let e_a1 = serde_json::json!({ "role": "assistant", "text": "第一段视频结果" });
+    let e_u_empty = serde_json::json!({ "role": "user", "text": "" });
+    let e_a_empty = serde_json::json!({ "role": "assistant", "text": "空提示回复" });
+    let e_u2 = serde_json::json!({ "role": "user", "text": "生成第二段雪景视频" });
+    let e_a2 = serde_json::json!({ "role": "assistant", "text": "第二段视频结果" });
+    let all = vec![&e_u1, &e_a1, &e_u_empty, &e_a_empty, &e_u2, &e_a2];
+
+    // Matched turn 1 MUST stop before e_u_empty/e_u2 and NOT include e_a2
+    let t1 = select_muse_history_turn_entries(&all, Some("生成第一段橘猫视频")).unwrap();
+    assert_eq!(t1.len(), 1);
+    assert_eq!(t1[0]["text"], "第一段视频结果");
+
+    // Unmatched non-empty prompt_hint MUST return None (not match empty user or fallback to latest turn)
+    assert!(select_muse_history_turn_entries(&all, Some("完全不存在的第三段任务")).is_none());
   }
 }

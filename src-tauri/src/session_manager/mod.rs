@@ -1162,6 +1162,8 @@ pub(crate) struct DirectTaskRemoteBinding {
   pub(crate) remote_thread_url: Option<String>,
   pub(crate) remote_conversation_id: Option<String>,
   pub(crate) watermark_free: bool,
+  pub(crate) is_media_task: bool,
+  pub(crate) active: bool,
   pub(crate) cancelled: bool,
   pub(crate) submission_unknown: bool,
   pub(crate) topic_id: Option<String>,
