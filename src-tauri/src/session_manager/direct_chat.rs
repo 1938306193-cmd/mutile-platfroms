@@ -1844,6 +1844,86 @@ impl SessionManager {
     self.send_direct_message(app, "cue", raw_uuid, raw_content, None).await
   }
 
+  pub(crate) fn record_direct_task_binding(
+    &self,
+    assistant_msg_id: &str,
+    update: impl FnOnce(&mut DirectTaskRemoteBinding),
+  ) {
+    let mut map = self
+      .direct_task_bindings
+      .lock()
+      .unwrap_or_else(|e| e.into_inner());
+    let entry = map
+      .entry(assistant_msg_id.to_string())
+      .or_insert_with(|| DirectTaskRemoteBinding {
+        watermark_free: true,
+        created_at_ms: now_ms(),
+        ..Default::default()
+      });
+    update(entry);
+    if map.len() > 256 {
+      let mut oldest: Vec<(String, u64)> = map
+        .iter()
+        .map(|(k, v)| (k.clone(), v.created_at_ms))
+        .collect();
+      oldest.sort_by_key(|(_, ts)| *ts);
+      let drop_n = oldest.len().saturating_sub(256);
+      for (k, _) in oldest.into_iter().take(drop_n) {
+        if k != assistant_msg_id {
+          map.remove(&k);
+        }
+      }
+    }
+  }
+
+  pub(crate) fn get_direct_task_binding(
+    &self,
+    assistant_msg_id: &str,
+  ) -> Option<DirectTaskRemoteBinding> {
+    self
+      .direct_task_bindings
+      .lock()
+      .ok()
+      .and_then(|map| map.get(assistant_msg_id).cloned())
+  }
+
+  pub(crate) async fn get_direct_task_messages_and_binding(
+    &self,
+    provider_id: &str,
+    account_uuid: &str,
+    assistant_msg_id: &str,
+  ) -> (Vec<GroupChatMessage>, Option<DirectTaskRemoteBinding>) {
+    let binding = self.get_direct_task_binding(assistant_msg_id);
+    let msgs = {
+      let locked = self.inner.lock().await;
+      locked
+        .store
+        .cue_direct_chats
+        .iter()
+        .find(|c| {
+          c.provider_id
+            .as_ref()
+            .map(|p| p.as_str())
+            .unwrap_or("cue")
+            == provider_id
+            && c.account_uuid == account_uuid
+        })
+        .map(|c| {
+          if c.messages.iter().any(|m| m.id == assistant_msg_id) {
+            c.messages.clone()
+          } else {
+            c.archived_topics
+              .iter()
+              .find(|t| t.messages.iter().any(|m| m.id == assistant_msg_id))
+              .map(|t| t.messages.clone())
+              .unwrap_or_default()
+          }
+        })
+        .unwrap_or_default()
+    };
+    (msgs, binding)
+  }
+
   pub async fn sync_muse_direct_task_from_remote(
     self: &Arc<Self>,
     app: &AppHandle,
@@ -1855,25 +1935,49 @@ impl SessionManager {
     if !provider_id.is_muse() {
       return Ok(false);
     }
+    let binding = self.get_direct_task_binding(assistant_msg_id);
+    if binding.as_ref().is_some_and(|b| b.cancelled) {
+      return Ok(false);
+    }
     let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
-    let key = AccountKey {
+    let host_key = AccountKey {
       provider_id: provider_id.clone(),
       uuid: uuid.clone(),
     };
+    // If Muse auto-switched accounts during execution, sync against the actual executing account
+    let exec_uuid = binding
+      .as_ref()
+      .and_then(|b| b.executed_account_uuid.as_deref())
+      .and_then(normalize_uuid)
+      .unwrap_or_else(|| uuid.clone());
+    let exec_key = AccountKey {
+      provider_id: provider_id.clone(),
+      uuid: exec_uuid.clone(),
+    };
+    let switched_exec = exec_key != host_key;
     let (proxy_url, bound_thread_url, existing_content, existing_media_len, existing_status, inferred_prompt) = {
       let locked = self.inner.lock().await;
       let acc = locked
         .store
         .accounts
         .iter()
-        .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
+        .find(|a| a.provider_id == exec_key.provider_id && a.uuid == exec_key.uuid)
         .ok_or_else(|| "未找到对应的 Muse 账号".to_string())?;
       let proxy_url = Self::resolve_account_effective_proxy(&locked.store, acc)?;
       let chat_opt = locked.store.cue_direct_chats.iter().find(|c| {
-        c.provider_id.as_ref().unwrap_or(&ProviderId::cue()) == &key.provider_id
-          && c.account_uuid == key.uuid
+        c.provider_id.as_ref().unwrap_or(&ProviderId::cue()) == &host_key.provider_id
+          && c.account_uuid == host_key.uuid
       });
-      let bound_thread_url = chat_opt.and_then(|c| c.thread_url.clone());
+      let bound_thread_url = binding
+        .as_ref()
+        .and_then(|b| b.remote_thread_url.clone())
+        .or_else(|| {
+          if switched_exec {
+            None
+          } else {
+            chat_opt.and_then(|c| c.thread_url.clone())
+          }
+        });
       let (cur_txt, cur_media_len, cur_status, prev_user_prompt) = chat_opt
         .and_then(|c| {
           let idx = c.messages.iter().position(|m| m.id == assistant_msg_id)?;
@@ -1900,9 +2004,9 @@ impl SessionManager {
         prev_user_prompt,
       )
     };
-    let cookie_header = self.read_protocol_cookie_header_for_key(app, &key).await?;
+    let cookie_header = self.read_protocol_cookie_header_for_key(app, &exec_key).await?;
     if cookie_header.trim().is_empty() {
-      return Err("缺少 Muse 登录 Cookie".to_string());
+      return Err("AUTH_REQUIRED: 缺少 Muse 登录 Cookie".to_string());
     }
     let session_id = bound_thread_url
       .as_deref()
@@ -1915,14 +2019,47 @@ impl SessionManager {
       hint,
     )
     .await;
-    let crate::protocol_client::ProtocolOutcome::Ok(reply) = outcome else {
-      return Ok(false);
+    let reply = match outcome {
+      crate::protocol_client::ProtocolOutcome::Ok(r) => r,
+      crate::protocol_client::ProtocolOutcome::NeedsAuth(msg) => {
+        self
+          .update_direct_reply(
+            app,
+            &host_key.provider_id,
+            &host_key.uuid,
+            assistant_msg_id,
+            GroupReplyStatus::NeedsAuth,
+            None,
+            Some(Some(crate::protocol_client::redact_sensitive_text(&msg))),
+            None,
+            None,
+            None,
+            true,
+          )
+          .await;
+        return Err(format!(
+          "AUTH_REQUIRED: {}",
+          crate::protocol_client::redact_sensitive_text(&msg)
+        ));
+      }
+      crate::protocol_client::ProtocolOutcome::FallbackWebView(err) => {
+        return Err(crate::protocol_client::redact_sensitive_text(&err));
+      }
+      crate::protocol_client::ProtocolOutcome::NeedsApproval { approval, .. } => {
+        return Err(crate::protocol_client::redact_sensitive_text(&approval.summary));
+      }
     };
+    if self
+      .get_direct_task_binding(assistant_msg_id)
+      .is_some_and(|b| b.cancelled)
+    {
+      return Ok(false);
+    }
     let (clean_text, cached_media) = self
       .process_reply_text_and_media(
         reply.text,
         reply.media,
-        &key.provider_id,
+        &exec_key.provider_id,
         proxy_url.as_ref(),
         &cookie_header,
       )
@@ -1933,6 +2070,11 @@ impl SessionManager {
     let recovered_video = cached_media.iter().any(|m| m.kind == "video") && existing_media_len == 0;
     if !has_new_media && !has_better_text {
       return Ok(false);
+    }
+    if let Some(ref tu) = reply.thread_url {
+      self.record_direct_task_binding(assistant_msg_id, |b| {
+        b.remote_thread_url = Some(tu.clone());
+      });
     }
     let next_text = if has_better_text {
       Some(clean_text)
@@ -1952,8 +2094,8 @@ impl SessionManager {
     self
       .update_direct_reply(
         app,
-        &key.provider_id,
-        &key.uuid,
+        &host_key.provider_id,
+        &host_key.uuid,
         assistant_msg_id,
         next_status,
         next_text,
@@ -1963,13 +2105,13 @@ impl SessionManager {
           None
         },
         next_media,
-        reply.thread_url,
+        if switched_exec { None } else { reply.thread_url },
         None,
         true,
       )
       .await;
     if recovered_video {
-      self.record_muse_video_success(app, &key.uuid).await;
+      self.record_muse_video_success(app, &exec_key.uuid).await;
     }
     Ok(true)
   }
@@ -1982,13 +2124,21 @@ impl SessionManager {
     assistant_msg_id: &str,
     prompt_hint: Option<&str>,
   ) -> Result<bool, String> {
+    if self
+      .get_direct_task_binding(assistant_msg_id)
+      .is_some_and(|b| b.cancelled)
+    {
+      return Ok(false);
+    }
     if provider_id.is_muse() {
       return self
         .sync_muse_direct_task_from_remote(app, provider_id, raw_uuid, assistant_msg_id, prompt_hint)
         .await;
     }
     if provider_id.is_cue() {
-      return self.sync_cue_direct_messages_with_result(app, raw_uuid).await;
+      return self
+        .sync_cue_direct_messages_for_task(app, raw_uuid, assistant_msg_id)
+        .await;
     }
     if provider_id.is_xiaodou() {
       return self
@@ -1998,6 +2148,17 @@ impl SessionManager {
     Ok(false)
   }
 
+  fn is_progress_placeholder_text(text: &str) -> bool {
+    let t = text.trim();
+    t.is_empty()
+      || t.contains("正在轮询成片")
+      || t.contains("豆包视频渲染中")
+      || t.contains("视频仍在云端渲染中")
+      || t.contains("正在向豆包提交视频生成任务")
+      || t.contains("正在通过豆包创作通道提交")
+      || t.contains("正在自动发送「确认」")
+  }
+
   async fn sync_xiaodou_direct_task_from_remote(
     self: &Arc<Self>,
     app: &AppHandle,
@@ -2005,12 +2166,27 @@ impl SessionManager {
     raw_uuid: &str,
     assistant_msg_id: &str,
   ) -> Result<bool, String> {
+    let binding = self.get_direct_task_binding(assistant_msg_id);
+    if binding.as_ref().is_some_and(|b| b.cancelled) {
+      return Ok(false);
+    }
     let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
     let key = AccountKey {
       provider_id: provider_id.clone(),
       uuid: uuid.clone(),
     };
-    let (proxy_url, bound_thread_url, existing_content, existing_media_len, existing_has_uncached, existing_status) = {
+    let prefer_watermark_free = binding.as_ref().map(|b| b.watermark_free).unwrap_or(true);
+    let task_bound_thread_url = binding.as_ref().and_then(|b| b.remote_thread_url.clone());
+
+    let (
+      proxy_url,
+      fallback_chat_thread_url,
+      existing_content,
+      existing_media_len,
+      existing_has_uncached,
+      existing_status,
+      is_still_inflight,
+    ) = {
       let locked = self.inner.lock().await;
       let acc = locked
         .store
@@ -2033,11 +2209,11 @@ impl SessionManager {
             .find(|t| t.messages.iter().any(|m| m.id == assistant_msg_id))
           {
             (
-              topic.thread_url.clone().or_else(|| chat.thread_url.clone()),
+              topic.thread_url.clone(),
               topic.messages.iter().find(|m| m.id == assistant_msg_id),
             )
           } else {
-            (chat.thread_url.clone(), None)
+            (None, None)
           }
         }
         None => (None, None),
@@ -2052,21 +2228,92 @@ impl SessionManager {
           )
         })
         .unwrap_or_else(|| (String::new(), 0, false, GroupReplyStatus::Done));
-      (proxy_url, thread_url, cur_txt, cur_media_len, cur_uncached, cur_status)
+      let inflight = matches!(
+        cur_status,
+        GroupReplyStatus::Queued
+          | GroupReplyStatus::Sending
+          | GroupReplyStatus::Streaming
+          | GroupReplyStatus::Reconciling
+      );
+      (
+        proxy_url,
+        thread_url,
+        cur_txt,
+        cur_media_len,
+        cur_uncached,
+        cur_status,
+        inflight,
+      )
     };
-    let cookie_header = self.read_xiaodou_cookie_header_for_key(app, &key).await?;
-    if cookie_header.trim().is_empty() {
-      return Err("缺少小豆（豆包）登录 Cookie".to_string());
-    }
-    let outcome = crate::protocol_xiaodou::fetch_latest_reply_for_thread(
-      proxy_url.as_ref(),
-      &cookie_header,
-      bound_thread_url.as_deref(),
-    )
-    .await;
-    let crate::protocol_client::ProtocolOutcome::Ok(reply) = outcome else {
+
+    // P0 task isolation: NEVER fall back to an unrelated previous chat thread_url when
+    // a tracked task has not yet received its own remote_conversation_id binding!
+    let effective_thread_url = if let Some(ref bound) = task_bound_thread_url {
+      Some(bound.clone())
+    } else if binding.is_some() || is_still_inflight {
+      return Ok(false);
+    } else {
+      fallback_chat_thread_url
+    };
+    let Some(ref target_thread_url) = effective_thread_url else {
       return Ok(false);
     };
+
+    let cookie_header = self.read_xiaodou_cookie_header_for_key(app, &key).await?;
+    if cookie_header.trim().is_empty() {
+      return Err("AUTH_REQUIRED: 缺少小豆（豆包）登录 Cookie".to_string());
+    }
+    let outcome = crate::protocol_xiaodou::fetch_latest_reply_for_thread_with_options(
+      proxy_url.as_ref(),
+      &cookie_header,
+      Some(target_thread_url.as_str()),
+      prefer_watermark_free,
+      true,
+    )
+    .await;
+    let reply = match outcome {
+      crate::protocol_client::ProtocolOutcome::Ok(r) => r,
+      crate::protocol_client::ProtocolOutcome::NeedsAuth(msg) => {
+        let clean_msg = crate::protocol_client::redact_sensitive_text(&msg);
+        self
+          .update_direct_reply(
+            app,
+            &key.provider_id,
+            &key.uuid,
+            assistant_msg_id,
+            GroupReplyStatus::NeedsAuth,
+            None,
+            Some(Some(clean_msg.clone())),
+            None,
+            None,
+            None,
+            true,
+          )
+          .await;
+        return Err(format!("AUTH_REQUIRED: {clean_msg}"));
+      }
+      crate::protocol_client::ProtocolOutcome::FallbackWebView(err) => {
+        return Err(crate::protocol_client::redact_sensitive_text(&err));
+      }
+      crate::protocol_client::ProtocolOutcome::NeedsApproval { approval, .. } => {
+        return Err(crate::protocol_client::redact_sensitive_text(&approval.summary));
+      }
+    };
+    // Verify task wasn't cancelled and remote conv_id still matches this task's binding
+    if let Some(latest_bind) = self.get_direct_task_binding(assistant_msg_id) {
+      if latest_bind.cancelled {
+        return Ok(false);
+      }
+      if let (Some(ref expected_cid), Some(ref got_url)) =
+        (&latest_bind.remote_conversation_id, &reply.thread_url)
+      {
+        if let Some(got_cid) = crate::protocol_xiaodou::parse_xiaodou_conv_id_from_thread_url(got_url) {
+          if got_cid != *expected_cid {
+            return Ok(false);
+          }
+        }
+      }
+    }
     let (clean_text, cached_media) = self
       .process_reply_text_and_media(
         reply.text,
@@ -2076,12 +2323,48 @@ impl SessionManager {
         &cookie_header,
       )
       .await;
+    // Re-check current state inside lock to avoid overwriting fresher media with stale snapshot
+    let (latest_content, latest_media_len, latest_has_uncached, latest_status) = {
+      let locked = self.inner.lock().await;
+      locked
+        .store
+        .cue_direct_chats
+        .iter()
+        .find(|c| {
+          c.provider_id.as_ref().unwrap_or(&ProviderId::cue()) == &key.provider_id
+            && c.account_uuid == key.uuid
+        })
+        .and_then(|c| {
+          c.messages
+            .iter()
+            .find(|m| m.id == assistant_msg_id)
+            .or_else(|| {
+              c.archived_topics
+                .iter()
+                .find_map(|t| t.messages.iter().find(|m| m.id == assistant_msg_id))
+            })
+        })
+        .map(|m| {
+          (
+            m.content.clone(),
+            m.media.len(),
+            m.media.iter().any(|item| item.local_path.is_none()),
+            m.status,
+          )
+        })
+        .unwrap_or((existing_content, existing_media_len, existing_has_uncached, existing_status))
+    };
+
     let has_new_media = !cached_media.is_empty()
-      && (cached_media.len() > existing_media_len
-        || (existing_has_uncached && cached_media.iter().any(|m| m.local_path.is_some()))
-        || existing_media_len == 0);
-    let has_better_text = clean_text.trim().chars().count() > existing_content.trim().chars().count()
-      && !clean_text.trim().is_empty();
+      && (cached_media.len() > latest_media_len
+        || (latest_has_uncached && cached_media.iter().any(|m| m.local_path.is_some()))
+        || latest_media_len == 0);
+    let clean_trimmed = clean_text.trim();
+    let replaces_placeholder =
+      !clean_trimmed.is_empty() && Self::is_progress_placeholder_text(&latest_content);
+    let has_better_text = !clean_trimmed.is_empty()
+      && (replaces_placeholder
+        || clean_trimmed.chars().count() > latest_content.trim().chars().count());
     if !has_new_media && !has_better_text {
       return Ok(false);
     }
@@ -2090,15 +2373,17 @@ impl SessionManager {
     } else {
       None
     };
-    let next_media = if !cached_media.is_empty() {
+    let next_media = if has_new_media {
       Some(cached_media)
     } else {
       None
     };
-    let next_status = if matches!(existing_status, GroupReplyStatus::Error | GroupReplyStatus::Done) {
+    let next_status = if has_new_media
+      || matches!(latest_status, GroupReplyStatus::Error | GroupReplyStatus::Done)
+    {
       GroupReplyStatus::Done
     } else {
-      existing_status
+      latest_status
     };
     self
       .update_direct_reply(
@@ -2550,6 +2835,31 @@ impl SessionManager {
           },
         );
       }
+      let active_topic_id = locked.store.cue_direct_chats[pos].active_topic_id.clone();
+      self.record_direct_task_binding(&assistant_id, |b| {
+        b.executed_provider_id = Some(key.provider_id.clone());
+        b.executed_account_uuid = Some(uuid.clone());
+        b.watermark_free = gen_options
+          .as_ref()
+          .and_then(|o| o.watermark_free)
+          .unwrap_or(true);
+        b.topic_id = active_topic_id;
+        b.created_at_ms = now;
+        // For Doubao video tasks, NEVER inherit a previous task's thread_url; wait for fresh ACK
+        if !(key.provider_id.is_xiaodou()
+          && gen_options
+            .as_ref()
+            .is_some_and(crate::protocol_client::DirectGenerationOptions::is_video_task))
+        {
+          if let Some(ref tu) = bound_thread {
+            b.remote_thread_url = Some(tu.clone());
+            if key.provider_id.is_xiaodou() {
+              b.remote_conversation_id =
+                crate::protocol_xiaodou::parse_xiaodou_conv_id_from_thread_url(tu);
+            }
+          }
+        }
+      });
       let snap = Self::snapshot_from_locked(&locked);
       (remote_target_dev, proxy_url, timezone, external_agent, brain_targets, bound_thread, last_remote_event_id, ctx_prompt, user_msg_id, assistant_id, snap)
     };
@@ -2670,7 +2980,7 @@ impl SessionManager {
             };
             let extra_sys_note = if is_brain_channel {
               Some(
-                "跨 AI 调度规范：你可以调用 diehao_list_accounts、diehao_ask_account、diehao_start_task、diehao_get_task、diehao_list_groups、diehao_send_group 工具指挥其他 AI 账号或群聊。禁止递归调用内置大脑自身；普通问答直接回复，不要无故调用调度工具；若提交了异步任务，可回复 task_id 或按需用 diehao_get_task 查询进展。",
+                "跨 AI 调度规范：你可以调用 diehao_list_accounts、diehao_ask_account、diehao_start_task、diehao_generate_video、diehao_get_task、diehao_sync_task、diehao_list_groups、diehao_send_group 工具指挥其他 AI 账号或群聊。禁止递归调用内置大脑自身；普通问答直接回复，不要无故调用调度工具；若提交了异步任务，可回复 task_id 或按需用 diehao_get_task / diehao_sync_task 查询进展。",
               )
             } else {
               None
@@ -3931,19 +4241,93 @@ impl SessionManager {
               locked.xiaodou_pending_clear.remove(&key)
             };
             let xd_prompt = context_prompt.as_deref().unwrap_or(&content);
-            crate::protocol_xiaodou::send_and_stream_reply_with_options(
-              proxy_url.as_ref(),
-              &cookie_header,
-              xd_prompt,
-              &attachments,
-              clear_ctx,
-              bound_thread_url.as_deref(),
-              false,
-              gen_options.as_ref(),
-              Some(prog_tx.clone()),
-              None,
-            )
-            .await
+            if let Some(opts) = gen_options.as_ref().filter(|o| o.is_video_task()) {
+              let (rtx, mut rrx) = tokio::sync::mpsc::unbounded_channel::<String>();
+              let mgr_bind = Arc::clone(&mgr);
+              let mid_bind = assistant_msg_id.clone();
+              let bind_handle = tauri::async_runtime::spawn(async move {
+                while let Some(url) = rrx.recv().await {
+                  let cid = crate::protocol_xiaodou::parse_xiaodou_conv_id_from_thread_url(&url);
+                  mgr_bind.record_direct_task_binding(&mid_bind, |b| {
+                    b.remote_thread_url = Some(url.clone());
+                    if cid.is_some() {
+                      b.remote_conversation_id = cid.clone();
+                    }
+                  });
+                }
+              });
+              let sub_outcome = crate::protocol_xiaodou::submit_doubao_web_video(
+                proxy_url.as_ref(),
+                &cookie_header,
+                xd_prompt,
+                &attachments,
+                opts,
+                Some(prog_tx.clone()),
+                Some(rtx),
+                None,
+              )
+              .await;
+              let _ = bind_handle.await;
+              // Release the per-account send mutex immediately after submission (~3-6s)
+              // so other chats/group tasks on the same Doubao account are never blocked during 2-3min rendering!
+              drop(_channel_guard);
+              match sub_outcome {
+                crate::protocol_client::ProtocolOutcome::Ok(submitted) => {
+                  let sub_cid = Some(submitted.conv_id.clone());
+                  let sub_url = submitted.thread_url.clone();
+                  mgr.record_direct_task_binding(&assistant_msg_id, |b| {
+                    b.remote_thread_url = Some(sub_url);
+                    b.remote_conversation_id = sub_cid;
+                    b.watermark_free = submitted.prefer_watermark_free;
+                  });
+                  if let Some(term) = submitted.terminal_reply {
+                    crate::protocol_client::ProtocolOutcome::Ok(term)
+                  } else {
+                    crate::protocol_xiaodou::poll_doubao_web_video_until_ready(
+                      proxy_url.as_ref(),
+                      &cookie_header,
+                      &submitted,
+                      Some(prog_tx.clone()),
+                    )
+                    .await
+                  }
+                }
+                crate::protocol_client::ProtocolOutcome::NeedsAuth(m) => {
+                  crate::protocol_client::ProtocolOutcome::NeedsAuth(m)
+                }
+                crate::protocol_client::ProtocolOutcome::FallbackWebView(e) => {
+                  if e.starts_with("SUBMISSION_UNKNOWN:") {
+                    mgr.record_direct_task_binding(&assistant_msg_id, |b| {
+                      b.submission_unknown = true;
+                    });
+                  }
+                  crate::protocol_client::ProtocolOutcome::FallbackWebView(e)
+                }
+                crate::protocol_client::ProtocolOutcome::NeedsApproval {
+                  partial_text,
+                  thread_url,
+                  approval,
+                } => crate::protocol_client::ProtocolOutcome::NeedsApproval {
+                  partial_text,
+                  thread_url,
+                  approval,
+                },
+              }
+            } else {
+              crate::protocol_xiaodou::send_and_stream_reply_with_options(
+                proxy_url.as_ref(),
+                &cookie_header,
+                xd_prompt,
+                &attachments,
+                clear_ctx,
+                bound_thread_url.as_deref(),
+                false,
+                gen_options.as_ref(),
+                Some(prog_tx.clone()),
+                None,
+              )
+              .await
+            }
           } else if key.provider_id.is_gemini() {
             let g_prompt = context_prompt.as_deref().unwrap_or(&content);
             crate::protocol_gemini::send_and_stream_reply(
@@ -4150,6 +4534,20 @@ impl SessionManager {
             }
           }
           let final_reply_copy = reply.text.clone();
+          mgr.record_direct_task_binding(&assistant_msg_id, |b| {
+            b.executed_provider_id = Some(effective_key.provider_id.clone());
+            b.executed_account_uuid = Some(effective_key.uuid.clone());
+            if let Some(ref alias) = switched_to_alias {
+              b.executed_account_alias = Some(alias.clone());
+            }
+            if let Some(ref tu) = reply.thread_url {
+              b.remote_thread_url = Some(tu.clone());
+              if effective_key.provider_id.is_xiaodou() {
+                b.remote_conversation_id =
+                  crate::protocol_xiaodou::parse_xiaodou_conv_id_from_thread_url(tu);
+              }
+            }
+          });
           mgr
             .update_direct_reply(
               &app_handle,
@@ -4345,6 +4743,9 @@ impl SessionManager {
     key: &AccountKey,
     msg_id: &str,
   ) -> ManagerSnapshot {
+    self.record_direct_task_binding(msg_id, |b| {
+      b.cancelled = true;
+    });
     let snap = {
       let mut locked = self.inner.lock().await;
       let mut sync_cancel_msg: Option<(crate::storage::GroupChatMessage, Option<String>)> = None;

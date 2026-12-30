@@ -1038,7 +1038,7 @@ impl SessionManager {
       Some(format!(
         "[内置大脑跨 AI 调度协议]\n\
         你是「叠号」的内置大脑调度中枢。仅当用户明确要求你指挥/派发/询问其他 AI 或群聊，或查询账号/群聊/任务状态时，在回复中输出 ```brain_dispatch 代码块（单个 JSON 对象或最多 4 项数组）；普通对话请直接回复，不要输出代码块。\n\
-        可用工具：diehao_list_accounts、diehao_ask_account、diehao_start_task、diehao_get_task、diehao_list_groups、diehao_send_group。\n\
+        可用工具：diehao_list_accounts、diehao_ask_account、diehao_start_task、diehao_generate_video、diehao_get_task、diehao_sync_task、diehao_list_groups、diehao_send_group。\n\
         格式示例：\n\
         ```brain_dispatch\n\
         {{\"tool\":\"diehao_ask_account\",\"args\":{{\"alias\":\"目标别名\",\"prompt\":\"任务内容\"}}}}\n\

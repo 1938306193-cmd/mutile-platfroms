@@ -59,16 +59,23 @@ impl DirectGenerationOptions {
       .is_some_and(|t| t.eq_ignore_ascii_case("image") || t.eq_ignore_ascii_case("image_gen"))
   }
 
-  pub fn normalized_aspect_ratio(&self) -> Option<String> {
-    let raw = self.aspect_ratio.as_deref()?.trim();
-    if raw.is_empty() || raw.eq_ignore_ascii_case("auto") {
-      return None;
+  pub fn validate_aspect_ratio(raw: &str) -> Result<Option<String>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+      return Ok(None);
     }
-    let normalized = raw.replace('：', ":").replace('x', ":").replace('X', ":");
+    let normalized = trimmed.replace('：', ":").replace('x', ":").replace('X', ":");
     match normalized.as_str() {
-      "16:9" | "9:16" | "1:1" | "3:4" | "4:3" | "21:9" => Some(normalized),
-      _ => Some(raw.to_string()),
+      "16:9" | "9:16" | "1:1" | "3:4" | "4:3" | "21:9" => Ok(Some(normalized)),
+      _ => Err(format!(
+        "不支持的画幅比例「{trimmed}」，仅支持 auto / 16:9 / 9:16 / 1:1 / 3:4 / 4:3 / 21:9"
+      )),
     }
+  }
+
+  pub fn normalized_aspect_ratio(&self) -> Option<String> {
+    let raw = self.aspect_ratio.as_deref()?;
+    Self::validate_aspect_ratio(raw).ok().flatten()
   }
 
   pub fn expected_media_kind(&self) -> Option<&'static str> {
@@ -81,6 +88,37 @@ impl DirectGenerationOptions {
     }
   }
 
+  fn contains_duration_hint(text: &str, secs: u32) -> bool {
+    let lower = text.to_ascii_lowercase();
+    let num = secs.to_string();
+    let mut search_from = 0usize;
+    while let Some(rel) = lower[search_from..].find(&num) {
+      let start = search_from + rel;
+      let end = start + num.len();
+      let prev_ok = lower[..start]
+        .chars()
+        .next_back()
+        .is_none_or(|c| !c.is_ascii_digit());
+      if prev_ok {
+        let rest = lower[end..].trim_start_matches(' ');
+        if rest.starts_with('秒') {
+          return true;
+        }
+        if let Some(after_s) = rest.strip_prefix('s') {
+          let next_ok = after_s
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_ascii_alphabetic());
+          if next_ok {
+            return true;
+          }
+        }
+      }
+      search_from = end;
+    }
+    false
+  }
+
   pub fn format_prompt_for_natural_video_provider(&self, prompt: &str) -> String {
     let trimmed = prompt.trim();
     if !self.is_video_task() && self.duration_secs.is_none() && self.normalized_aspect_ratio().is_none() {
@@ -88,10 +126,7 @@ impl DirectGenerationOptions {
     }
     let mut hints = Vec::new();
     if let Some(secs) = self.duration_secs.filter(|s| *s > 0) {
-      let s_zh = format!("{secs}秒");
-      let s_zh_sp = format!("{secs} 秒");
-      let s_en = format!("{secs}s");
-      if !trimmed.contains(&s_zh) && !trimmed.contains(&s_zh_sp) && !trimmed.to_ascii_lowercase().contains(&s_en) {
+      if !Self::contains_duration_hint(trimmed, secs) {
         hints.push(format!("时长 {secs} 秒"));
       }
     }
@@ -338,6 +373,313 @@ pub fn classify_transport_hint(chain: &str, is_timeout: bool, is_connect: bool) 
   }
 }
 
+pub fn sanitize_url_for_mcp(raw: &str) -> Option<String> {
+  let trimmed = raw.trim();
+  if trimmed.is_empty() || trimmed.starts_with("data:") {
+    return None;
+  }
+  let mut parsed = url::Url::parse(trimmed).ok()?;
+  if !matches!(parsed.scheme(), "http" | "https") {
+    return None;
+  }
+  let _ = parsed.set_username("");
+  let _ = parsed.set_password(None);
+  parsed.set_query(None);
+  parsed.set_fragment(None);
+  Some(parsed.to_string())
+}
+
+fn is_sensitive_param_key(key: &str) -> bool {
+  let low = key.trim().to_ascii_lowercase();
+  matches!(
+    low.as_str(),
+    "policy"
+      | "signature"
+      | "key-pair-id"
+      | "x-amz-signature"
+      | "x-amz-security-token"
+      | "x-amz-credential"
+      | "token"
+      | "access_token"
+      | "refresh_token"
+      | "sessionid"
+      | "sessionid_ss"
+      | "sid_tt"
+      | "sid_guard"
+      | "passport_csrf_token"
+      | "passport_csrf_token_default"
+      | "mstoken"
+      | "x-bogus"
+      | "a_bogus"
+      | "auth"
+      | "sig"
+      | "sign"
+      | "key"
+      | "apikey"
+      | "api_key"
+      | "secret"
+      | "password"
+      | "passwd"
+      | "pwd"
+      | "cookie"
+      | "authorization"
+  ) || low.contains("token")
+    || low.contains("signature")
+    || low.contains("secret")
+    || low.contains("cookie")
+    || low.contains("session")
+    || low.contains("passwd")
+    || low.contains("password")
+}
+
+fn redact_urls_in_text(input: &str) -> String {
+  let mut out = String::with_capacity(input.len());
+  let mut cursor = 0usize;
+  let bytes = input.as_bytes();
+  while cursor < bytes.len() {
+    let rest = &input[cursor..];
+    let next_http = rest.find("http://");
+    let next_https = rest.find("https://");
+    let next_socks = rest.find("socks5://");
+    let rel = [next_http, next_https, next_socks]
+      .into_iter()
+      .flatten()
+      .min();
+    let Some(offset) = rel else {
+      out.push_str(rest);
+      break;
+    };
+    out.push_str(&rest[..offset]);
+    let url_start = cursor + offset;
+    let url_rest = &input[url_start..];
+    let url_len = url_rest
+      .find(|c: char| {
+        c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | ')' | ']' | '}' | ',')
+      })
+      .unwrap_or(url_rest.len());
+    let candidate = &url_rest[..url_len];
+    if let Ok(mut parsed) = url::Url::parse(candidate) {
+      let has_cred = !parsed.username().is_empty() || parsed.password().is_some();
+      let has_query = parsed.query().is_some();
+      if has_cred {
+        let _ = parsed.set_username("redacted");
+        let _ = parsed.set_password(None);
+      }
+      if has_query {
+        let pairs: Vec<(String, String)> = parsed
+          .query_pairs()
+          .map(|(k, v)| {
+            if is_sensitive_param_key(&k) {
+              (k.into_owned(), "<redacted>".to_string())
+            } else {
+              (k.into_owned(), v.into_owned())
+            }
+          })
+          .collect();
+        parsed.set_query(None);
+        {
+          let mut qp = parsed.query_pairs_mut();
+          for (k, v) in pairs {
+            qp.append_pair(&k, &v);
+          }
+        }
+      }
+      out.push_str(parsed.as_str());
+    } else {
+      out.push_str(candidate);
+    }
+    cursor = url_start + url_len;
+  }
+  out
+}
+
+fn redact_kv_secrets_in_text(input: &str) -> String {
+  let mut text = input.to_string();
+  // Redact "Bearer <token>"
+  loop {
+    let lower = text.to_ascii_lowercase();
+    let Some(pos) = lower.find("bearer ") else {
+      break;
+    };
+    let val_start = pos + 7;
+    let rest = &text[val_start..];
+    if rest.starts_with("<redacted>") {
+      // Advance past already redacted occurrence by searching remaining slice
+      let mut out = String::with_capacity(text.len());
+      let mut scan = 0usize;
+      let mut changed = false;
+      while scan < text.len() {
+        let sub_low = text[scan..].to_ascii_lowercase();
+        let Some(rel) = sub_low.find("bearer ") else {
+          out.push_str(&text[scan..]);
+          break;
+        };
+        let abs = scan + rel;
+        out.push_str(&text[scan..abs + 7]);
+        let after = &text[abs + 7..];
+        let tok_len = after
+          .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | ')' | '}'))
+          .unwrap_or(after.len());
+        let tok = &after[..tok_len];
+        if tok == "<redacted>" {
+          out.push_str(tok);
+        } else {
+          out.push_str("<redacted>");
+          changed = true;
+        }
+        scan = abs + 7 + tok_len;
+      }
+      text = out;
+      if !changed {
+        break;
+      }
+      continue;
+    }
+    let tok_len = rest
+      .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | ')' | '}'))
+      .unwrap_or(rest.len());
+    text.replace_range(val_start..val_start + tok_len, "<redacted>");
+  }
+
+  // Redact common key=value / "key":"value" / Header: value secret patterns
+  for pat in [
+    "sessionid=",
+    "sessionid_ss=",
+    "sid_tt=",
+    "sid_guard=",
+    "passport_csrf_token=",
+    "passport_csrf_token_default=",
+    "mstoken=",
+    "x-bogus=",
+    "a_bogus=",
+    "policy=",
+    "signature=",
+    "key-pair-id=",
+    "access_token=",
+    "refresh_token=",
+    "x-amz-security-token=",
+    "x-amz-signature=",
+    "cookie:",
+    "set-cookie:",
+    "authorization:",
+    "x-tt-passport-csrf-token:",
+  ] {
+    let mut out = String::with_capacity(text.len());
+    let mut scan = 0usize;
+    let mut changed = false;
+    while scan < text.len() {
+      let sub_low = text[scan..].to_ascii_lowercase();
+      let Some(rel) = sub_low.find(pat) else {
+        out.push_str(&text[scan..]);
+        break;
+      };
+      let abs = scan + rel;
+      let val_start = abs + pat.len();
+      out.push_str(&text[scan..val_start]);
+      let after = &text[val_start..];
+      let ws_prefix_len = if pat.ends_with(':') {
+        after.len() - after.trim_start_matches([' ', '\t']).len()
+      } else {
+        0
+      };
+      out.push_str(&after[..ws_prefix_len]);
+      let val_slice = &after[ws_prefix_len..];
+      let end_delim = |c: char| {
+        if pat.ends_with(':') {
+          matches!(c, '\r' | '\n')
+        } else {
+          c.is_whitespace() || matches!(c, '&' | ';' | '"' | '\'' | ',' | ')' | '}' | ']')
+        }
+      };
+      let val_len = val_slice.find(end_delim).unwrap_or(val_slice.len());
+      let val = &val_slice[..val_len];
+      if val == "<redacted>" || val.is_empty() {
+        out.push_str(val);
+      } else {
+        out.push_str("<redacted>");
+        changed = true;
+      }
+      scan = val_start + ws_prefix_len + val_len;
+    }
+    if changed {
+      text = out;
+    }
+  }
+
+  // Redact JSON string values for sensitive keys like "token":"..." / "cookie":"..."
+  for key in [
+    "\"cookie\"",
+    "\"token\"",
+    "\"access_token\"",
+    "\"refresh_token\"",
+    "\"authorization\"",
+    "\"sessionid\"",
+    "\"password\"",
+    "\"secret\"",
+    "\"signature\"",
+    "\"policy\"",
+    "\"bearer_token\"",
+  ] {
+    let mut out = String::with_capacity(text.len());
+    let mut scan = 0usize;
+    let mut changed = false;
+    while scan < text.len() {
+      let sub_low = text[scan..].to_ascii_lowercase();
+      let Some(rel) = sub_low.find(key) else {
+        out.push_str(&text[scan..]);
+        break;
+      };
+      let abs = scan + rel;
+      let after_key = abs + key.len();
+      let rest = &text[after_key..];
+      let trimmed_colon = rest.trim_start();
+      if let Some(after_colon) = trimmed_colon.strip_prefix(':') {
+        let trimmed_val = after_colon.trim_start();
+        if let Some(after_quote) = trimmed_val.strip_prefix('"') {
+          let prefix_len = rest.len() - after_quote.len();
+          let mut escaped = false;
+          let mut val_end = after_quote.len();
+          for (idx, ch) in after_quote.char_indices() {
+            if escaped {
+              escaped = false;
+              continue;
+            }
+            if ch == '\\' {
+              escaped = true;
+            } else if ch == '"' {
+              val_end = idx;
+              break;
+            }
+          }
+          out.push_str(&text[scan..after_key + prefix_len]);
+          if &after_quote[..val_end] == "<redacted>" {
+            out.push_str("<redacted>");
+          } else {
+            out.push_str("<redacted>");
+            changed = true;
+          }
+          scan = after_key + prefix_len + val_end;
+          continue;
+        }
+      }
+      out.push_str(&text[scan..after_key]);
+      scan = after_key;
+    }
+    if changed {
+      text = out;
+    }
+  }
+  text
+}
+
+pub fn redact_sensitive_text(raw: &str) -> String {
+  if raw.is_empty() {
+    return String::new();
+  }
+  let pass1 = redact_urls_in_text(raw);
+  redact_kv_secrets_in_text(&pass1)
+}
+
 pub fn format_reqwest_error(err: &reqwest::Error) -> String {
   use std::error::Error as _;
   let mut parts = vec![err.to_string()];
@@ -349,7 +691,7 @@ pub fn format_reqwest_error(err: &reqwest::Error) -> String {
     }
     cur = src.source();
   }
-  let chain = parts.join(": ");
+  let chain = redact_sensitive_text(&parts.join(": "));
   match classify_transport_hint(&chain, err.is_timeout(), err.is_connect()) {
     Some(hint) => format!("{hint} ({chain})"),
     None => chain,
@@ -1113,5 +1455,36 @@ mod tests {
     let already_specified = opts.format_prompt_for_natural_video_provider("生成5秒16:9视频：橘猫");
     assert!(!already_specified.contains("时长 5 秒"));
     assert!(!already_specified.contains("画幅比例 16:9"));
+
+    // "15秒" must NOT be mistaken for containing "5秒"
+    let fifteen_prompt = opts.format_prompt_for_natural_video_provider("参考15秒的运镜风格生成一段视频");
+    assert!(fifteen_prompt.contains("时长 5 秒"));
+
+    // Strict aspect ratio validation
+    assert!(DirectGenerationOptions::validate_aspect_ratio("invalid-ratio").is_err());
+    assert_eq!(DirectGenerationOptions::validate_aspect_ratio("auto").unwrap(), None);
+  }
+
+  #[test]
+  fn redact_sensitive_text_and_sanitize_url_strip_signatures_and_credentials() {
+    let signed = "https://private-us-east-1.manuscdn.com/sessionFile/abc/video.mp4?Policy=eyJzdGF0ZW1lbnQiOiJ4In0_&Key-Pair-Id=K2QY5QTL8&Signature=SECRET_SIG";
+    assert_eq!(
+      sanitize_url_for_mcp(signed).as_deref(),
+      Some("https://private-us-east-1.manuscdn.com/sessionFile/abc/video.mp4")
+    );
+    assert_eq!(sanitize_url_for_mcp("data:image/png;base64,AAA"), None);
+
+    let noisy = format!(
+      "HTTP 403 proxy http://alice:superpass@127.0.0.1:7890 failed on {signed} with Bearer tok_live_999 sessionid=my_sess_123 {{\"token\":\"json_tok_888\"}}"
+    );
+    let clean = redact_sensitive_text(&noisy);
+    assert!(!clean.contains("superpass"));
+    assert!(!clean.contains("SECRET_SIG"));
+    assert!(!clean.contains("eyJzdGF0ZW1lbnQi"));
+    assert!(!clean.contains("K2QY5QTL8"));
+    assert!(!clean.contains("tok_live_999"));
+    assert!(!clean.contains("my_sess_123"));
+    assert!(!clean.contains("json_tok_888"));
+    assert!(clean.contains("<redacted>"));
   }
 }

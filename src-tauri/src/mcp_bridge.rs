@@ -823,6 +823,7 @@ struct LocalMcpTaskRecord {
   expected_media_kind: Option<String>,
   prompt_hint: String,
   created_at_ms: u64,
+  completed: bool,
 }
 
 type LocalMcpTaskMap = Arc<tokio::sync::Mutex<HashMap<String, LocalMcpTaskRecord>>>;
@@ -943,12 +944,14 @@ pub fn diehao_tools_to_mcp_list() -> Vec<Value> {
             "description": "可选，视频/生图模型标识。豆包视频支持 seedance_v2.0_mini（默认免费档）/ seedance_v2.0（Fast）/ seedance_v2.0_std（2.0）/ seedance_v2.5。"
           },
           "duration_secs": {
-            "type": "number",
-            "description": "可选，目标视频时长（秒），如 5 / 10 / 15。"
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 60,
+            "description": "可选，目标视频时长（整数秒）。豆包支持 4~15（默认 5），Cue / Muse 支持 1~60。"
           },
           "aspect_ratio": {
             "type": "string",
-            "description": "可选，画幅比例，如 16:9 / 9:16 / 1:1 / 3:4 / 4:3 / 21:9。"
+            "description": "可选，画幅比例，仅支持 auto / 16:9 / 9:16 / 1:1 / 3:4 / 4:3 / 21:9。"
           },
           "watermark_free": {
             "type": "boolean",
@@ -962,7 +965,12 @@ pub fn diehao_tools_to_mcp_list() -> Vec<Value> {
             "type": "boolean",
             "description": "可选，是否把本地近期聊天记录拼接到本次提示词中。传 false 原样直发 prompt；不传时 Muse 默认跟随叠号设置（默认关闭，使用 Muse 服务端自带会话记忆），外部无状态 Agent 默认开启。"
           },
-          "wait_timeout_secs": { "type": "number", "description": "可选，同步等待回复的超时秒数（默认 90，范围 5~600）。" }
+          "wait_timeout_secs": {
+            "type": "integer",
+            "minimum": 5,
+            "maximum": 600,
+            "description": "可选，同步等待回复的超时整数秒数（默认 90，范围 5~600）。"
+          }
         },
         "required": ["prompt"]
       }
@@ -991,12 +999,14 @@ pub fn diehao_tools_to_mcp_list() -> Vec<Value> {
             "description": "可选，视频/生图模型（豆包支持 seedance_v2.0_mini / seedance_v2.0 / seedance_v2.0_std / seedance_v2.5）。"
           },
           "duration_secs": {
-            "type": "number",
-            "description": "可选，目标视频时长（秒），如 5 / 10 / 15。"
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 60,
+            "description": "可选，目标视频时长（整数秒）。豆包支持 4~15（默认 5），Cue / Muse 支持 1~60。"
           },
           "aspect_ratio": {
             "type": "string",
-            "description": "可选，画幅比例，如 16:9 / 9:16 / 1:1 / 3:4 / 4:3 / 21:9。"
+            "description": "可选，画幅比例，仅支持 auto / 16:9 / 9:16 / 1:1 / 3:4 / 4:3 / 21:9。"
           },
           "watermark_free": {
             "type": "boolean",
@@ -1030,20 +1040,24 @@ pub fn diehao_tools_to_mcp_list() -> Vec<Value> {
             "description": "可选，视频模型。豆包默认 seedance_v2.0_mini（免费档），可选 seedance_v2.0（Fast）/ seedance_v2.0_std（2.0）/ seedance_v2.5。"
           },
           "duration_secs": {
-            "type": "number",
-            "description": "可选，视频时长（秒），豆包默认 5（支持 5/10），Cue/Muse 可指定 5~15。"
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 60,
+            "description": "可选，视频时长（整数秒）。豆包支持 4~15（默认 5），Cue / Muse 支持 1~60。"
           },
           "aspect_ratio": {
             "type": "string",
-            "description": "可选，画幅比例，如 16:9 / 9:16 / 1:1 / 3:4 / 4:3 / 21:9。"
+            "description": "可选，画幅比例，仅支持 auto / 16:9 / 9:16 / 1:1 / 3:4 / 4:3 / 21:9。"
           },
           "watermark_free": {
             "type": "boolean",
             "description": "可选，豆包视频是否优先使用无水印接口下载（默认 true）。"
           },
           "wait_timeout_secs": {
-            "type": "number",
-            "description": "可选，等待成片落盘的超时秒数（默认 0 立即返回 task_id；传入 5~600 则持续同步等待直到视频落盘或超时）。"
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 600,
+            "description": "可选，等待成片落盘的超时整数秒数（默认 0 立即返回 task_id；传入 5~600 则持续同步等待直到视频落盘或超时）。"
           }
         },
         "required": ["prompt"]
@@ -1194,11 +1208,31 @@ fn resolve_target_account<'a>(
   provider_id: Option<&str>,
   video_only: bool,
 ) -> Result<&'a AccountRecord, String> {
+  let provider_filter = provider_id.map(str::trim).filter(|p| !p.is_empty());
+  if let Some(pf) = provider_filter {
+    if video_only && !supports_video_gen_provider(&pf.to_ascii_lowercase()) {
+      return Err(format!(
+        "平台「{pf}」暂不支持视频生成，请选择 muse / cue / xiaodou"
+      ));
+    }
+  }
   if let Some(uid) = account_uuid.map(str::trim).filter(|s| !s.is_empty()) {
     let acc = accounts
       .iter()
       .find(|a| a.uuid == uid)
       .ok_or_else(|| format!("未找到 UUID 为「{uid}」的账号"))?;
+    if let Some(pf) = provider_filter {
+      if !acc.provider_id.as_str().eq_ignore_ascii_case(pf) {
+        return Err(format!(
+          "账号「{}」所属平台为「{}」，与指定的 provider_id「{pf}」不一致",
+          acc.alias,
+          acc.provider_id.as_str()
+        ));
+      }
+    }
+    if acc.auth_state == AuthState::LoggedOut {
+      return Err(format!("账号「{}」已登出，请先在叠号中重新登录", acc.alias));
+    }
     if video_only && !supports_video_gen_provider(acc.provider_id.as_str()) {
       return Err(format!(
         "账号「{}」所属平台「{}」暂不支持视频生成（支持 muse / cue / xiaodou）",
@@ -1210,18 +1244,28 @@ fn resolve_target_account<'a>(
   }
   if let Some(name) = alias.map(str::trim).filter(|s| !s.is_empty()) {
     let lower = name.to_lowercase();
+    let matches_provider = |a: &&AccountRecord| -> bool {
+      provider_filter
+        .map(|p| a.provider_id.as_str().eq_ignore_ascii_case(p))
+        .unwrap_or(true)
+    };
     let found = accounts
       .iter()
-      .find(|a| {
-        a.alias.to_lowercase() == lower
-          && provider_id
-            .map(str::trim)
-            .filter(|p| !p.is_empty())
-            .map(|p| a.provider_id.as_str().eq_ignore_ascii_case(p))
-            .unwrap_or(true)
+      .filter(|a| matches_provider(a) && a.auth_state != AuthState::LoggedOut)
+      .find(|a| a.alias.to_lowercase() == lower)
+      .or_else(|| {
+        accounts
+          .iter()
+          .filter(|a| matches_provider(a) && a.auth_state != AuthState::LoggedOut)
+          .find(|a| a.alias.to_lowercase().contains(&lower))
       })
-      .or_else(|| accounts.iter().find(|a| a.alias.to_lowercase().contains(&lower)))
-      .ok_or_else(|| format!("未找到别名匹配「{name}」的账号"))?;
+      .ok_or_else(|| {
+        if let Some(pf) = provider_filter {
+          format!("未在平台「{pf}」找到别名匹配「{name}」的在线账号")
+        } else {
+          format!("未找到别名匹配「{name}」的在线账号")
+        }
+      })?;
     if video_only && !supports_video_gen_provider(found.provider_id.as_str()) {
       return Err(format!(
         "账号「{}」所属平台「{}」暂不支持视频生成（支持 muse / cue / xiaodou）",
@@ -1230,13 +1274,6 @@ fn resolve_target_account<'a>(
       ));
     }
     return Ok(found);
-  }
-  if let Some(pf) = provider_id.map(str::trim).filter(|s| !s.is_empty()) {
-    if video_only && !supports_video_gen_provider(&pf.to_ascii_lowercase()) {
-      return Err(format!(
-        "平台「{pf}」暂不支持视频生成，请选择 muse / cue / xiaodou"
-      ));
-    }
   }
   let mut candidates: Vec<&AccountRecord> = accounts
     .iter()
@@ -1248,9 +1285,7 @@ fn resolve_target_account<'a>(
       }
     })
     .filter(|a| {
-      provider_id
-        .map(str::trim)
-        .filter(|p| !p.is_empty())
+      provider_filter
         .map(|p| a.provider_id.as_str().eq_ignore_ascii_case(p))
         .unwrap_or(true)
     })
@@ -1271,52 +1306,116 @@ fn resolve_target_account<'a>(
   Ok(candidates[0])
 }
 
+fn parse_strict_u64_param(args: &Value, key: &str) -> Result<Option<u64>, String> {
+  let Some(v) = args.get(key) else {
+    return Ok(None);
+  };
+  if v.is_null() {
+    return Ok(None);
+  }
+  v.as_u64()
+    .map(Some)
+    .ok_or_else(|| format!("参数 {key} 必须是非负整数"))
+}
+
 fn parse_generation_options_from_mcp_args(
   args: &Value,
   force_video: bool,
-) -> Option<crate::protocol_client::DirectGenerationOptions> {
+  resolved_provider_id: Option<&str>,
+) -> Result<Option<crate::protocol_client::DirectGenerationOptions>, String> {
   let task_type = if force_video {
     Some("video".to_string())
+  } else if let Some(raw_tt) = args.get("task_type") {
+    if raw_tt.is_null() {
+      None
+    } else {
+      let s = raw_tt
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "参数 task_type 必须为字符串（chat / image / video）".to_string())?;
+      let low = s.to_ascii_lowercase();
+      if !matches!(low.as_str(), "chat" | "image" | "image_gen" | "video" | "video_gen") {
+        return Err(format!(
+          "不支持的 task_type「{s}」，仅支持 chat / image / video"
+        ));
+      }
+      Some(low)
+    }
   } else {
-    args
-      .get("task_type")
-      .and_then(|v| v.as_str())
-      .map(str::trim)
-      .filter(|s| !s.is_empty())
-      .map(ToString::to_string)
+    None
   };
-  let video_model = args
-    .get("video_model")
-    .and_then(|v| v.as_str())
-    .map(str::trim)
-    .filter(|s| !s.is_empty())
-    .map(ToString::to_string);
-  let duration_secs = args
-    .get("duration_secs")
-    .and_then(|v| v.as_u64())
-    .map(|n| n.clamp(1, 600) as u32);
-  let aspect_ratio = args
-    .get("aspect_ratio")
-    .and_then(|v| v.as_str())
-    .map(str::trim)
-    .filter(|s| !s.is_empty())
-    .map(ToString::to_string);
-  let watermark_free = args.get("watermark_free").and_then(|v| v.as_bool());
+  let is_video = force_video
+    || task_type
+      .as_deref()
+      .is_some_and(|t| matches!(t, "video" | "video_gen"));
+  let video_model = if let Some(v) = args.get("video_model") {
+    if v.is_null() {
+      None
+    } else {
+      let s = v
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "参数 video_model 必须为非空字符串".to_string())?;
+      Some(s.to_string())
+    }
+  } else {
+    None
+  };
+  let duration_secs = match parse_strict_u64_param(args, "duration_secs")? {
+    Some(d) => {
+      if d == 0 || d > 60 {
+        return Err(format!("参数 duration_secs 超出范围（1~60 秒），当前传入 {d}"));
+      }
+      Some(d as u32)
+    }
+    None => None,
+  };
+  let aspect_ratio = if let Some(v) = args.get("aspect_ratio") {
+    if v.is_null() {
+      None
+    } else {
+      let s = v
+        .as_str()
+        .map(str::trim)
+        .ok_or_else(|| "参数 aspect_ratio 必须为字符串".to_string())?;
+      crate::protocol_client::DirectGenerationOptions::validate_aspect_ratio(s)?
+    }
+  } else {
+    None
+  };
+  let watermark_free = if let Some(v) = args.get("watermark_free") {
+    if v.is_null() {
+      None
+    } else {
+      Some(
+        v.as_bool()
+          .ok_or_else(|| "参数 watermark_free 必须为布尔值".to_string())?,
+      )
+    }
+  } else {
+    None
+  };
+  if is_video && resolved_provider_id == Some("xiaodou") {
+    crate::protocol_xiaodou::validate_doubao_video_model(video_model.as_deref())?;
+    crate::protocol_xiaodou::validate_doubao_video_duration(duration_secs)?;
+  }
   if task_type.is_none()
     && video_model.is_none()
     && duration_secs.is_none()
     && aspect_ratio.is_none()
     && watermark_free.is_none()
   {
-    return None;
+    return Ok(None);
   }
-  Some(crate::protocol_client::DirectGenerationOptions {
+  Ok(Some(crate::protocol_client::DirectGenerationOptions {
     task_type,
     video_model,
     duration_secs,
     aspect_ratio,
     watermark_free,
-  })
+  }))
 }
 
 fn is_terminal_media_refusal(text: &str) -> bool {
@@ -1324,45 +1423,78 @@ fn is_terminal_media_refusal(text: &str) -> bool {
   if trimmed.is_empty() {
     return false;
   }
-  [
+  if [
     "不可用于创作",
     "升级正式订阅",
     "免费体验套餐",
     "订阅标准套餐专属能力",
-    "今日视频生成免费次数",
-    "次数已用完",
-    "额度已用完",
+    "免费次数已用完",
     "免费额度已用完",
-    "开通订阅",
-    "畅享更多额度",
+    "额度已用完",
+    "次数已用完",
     "视频生成额度已用完",
+    "畅享更多额度",
     "视频生成失败",
     "内容未通过",
     "审核未通过",
     "回复“我同意”",
     "回复\"我同意\"",
     "需要你确认一次",
-    "710022004",
-    "710022002",
-    "风控",
+    "触发网关拦截",
+    "触发网关风控",
+    "触发频率限制",
   ]
   .iter()
   .any(|kw| trimmed.contains(kw))
+  {
+    return true;
+  }
+  (trimmed.contains("请开通订阅") || trimmed.contains("开通订阅畅享"))
+    && !trimmed.contains("无需开通订阅")
 }
 
 fn collect_direct_turn_messages<'a>(
   messages: &'a [crate::storage::GroupChatMessage],
+  user_msg_id: &str,
   assistant_msg_id: &str,
 ) -> Vec<&'a crate::storage::GroupChatMessage> {
   let Some(start_idx) = messages.iter().position(|m| m.id == assistant_msg_id) else {
     return Vec::new();
   };
+  let assistant_remote_id = messages[start_idx].remote_id.as_deref();
+  let user_remote_id = if user_msg_id.is_empty() {
+    None
+  } else {
+    messages
+      .iter()
+      .find(|m| m.id == user_msg_id)
+      .and_then(|m| m.remote_id.as_deref())
+  };
+  let belongs_to_this_turn = |rid: &str| -> bool {
+    rid == assistant_msg_id
+      || (!user_msg_id.is_empty() && rid == user_msg_id)
+      || assistant_remote_id.is_some_and(|arid| rid == arid)
+      || user_remote_id.is_some_and(|urid| rid == urid)
+  };
   let mut out = Vec::new();
+  let mut saw_next_user = false;
   for m in &messages[start_idx..] {
     if m.role == "user" {
-      break;
+      saw_next_user = true;
+      continue;
     }
-    out.push(m);
+    if !saw_next_user {
+      if let Some(ref rt) = m.reply_to_id {
+        if !rt.trim().is_empty() && !belongs_to_this_turn(rt.trim()) {
+          continue;
+        }
+      }
+      out.push(m);
+    } else if let Some(ref rt) = m.reply_to_id {
+      if !rt.trim().is_empty() && belongs_to_this_turn(rt.trim()) {
+        out.push(m);
+      }
+    }
   }
   out
 }
@@ -1373,8 +1505,9 @@ fn merge_turn_media_attachments(
   let mut out: Vec<crate::storage::GroupMediaAttachment> = Vec::new();
   for msg in turn_msgs {
     for item in &msg.media {
+      let item_key = SessionManager::cue_media_stable_key(item);
       let existing_pos = out.iter().position(|prev| {
-        (!item.url.is_empty() && prev.url == item.url)
+        SessionManager::cue_media_stable_key(prev) == item_key
           || (item.local_path.is_some() && prev.local_path == item.local_path)
       });
       if let Some(pos) = existing_pos {
@@ -1389,8 +1522,25 @@ fn merge_turn_media_attachments(
   out
 }
 
-fn load_local_attachments_for_mcp(
+fn detect_image_magic_mime(bytes: &[u8]) -> Option<&'static str> {
+  if bytes.len() >= 8 && bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+    Some("image/png")
+  } else if bytes.len() >= 3 && bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+    Some("image/jpeg")
+  } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+    Some("image/webp")
+  } else if bytes.len() >= 6 && (bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")) {
+    Some("image/gif")
+  } else if bytes.len() >= 2 && bytes.starts_with(b"BM") {
+    Some("image/bmp")
+  } else {
+    None
+  }
+}
+
+async fn load_local_attachments_for_mcp(
   args: &Value,
+  image_only: bool,
 ) -> Result<Option<Vec<crate::protocol_client::DirectUploadAttachment>>, String> {
   let Some(arr) = args.get("attachment_paths").and_then(|v| v.as_array()) else {
     return Ok(None);
@@ -1402,33 +1552,70 @@ fn load_local_attachments_for_mcp(
     return Err("单次最多附加 6 个文件".to_string());
   }
   let mut out = Vec::with_capacity(arr.len());
+  let mut total_bytes: u64 = 0;
   for item in arr {
     let raw_path = item
       .as_str()
       .map(str::trim)
       .filter(|s| !s.is_empty())
       .ok_or_else(|| "attachment_paths 中包含空路径".to_string())?;
+    if raw_path.starts_with("\\\\") || raw_path.starts_with("//") {
+      return Err(format!("禁止读取网络共享/UNC 路径附件: {raw_path}"));
+    }
     let path = std::path::Path::new(raw_path);
-    if !path.is_file() {
+    if !path.is_absolute() {
+      return Err(format!("附件路径必须为本机绝对路径: {raw_path}"));
+    }
+    if path
+      .components()
+      .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+      return Err(format!("附件路径不允许包含目录跳转（..）: {raw_path}"));
+    }
+    let canon = tokio::fs::canonicalize(path)
+      .await
+      .map_err(|e| format!("无法规范化附件路径「{raw_path}」: {e}"))?;
+    let meta = tokio::fs::metadata(&canon)
+      .await
+      .map_err(|e| format!("读取附件元数据失败: {e}"))?;
+    if !meta.is_file() {
       return Err(format!("附件文件不存在或不是普通文件: {raw_path}"));
     }
-    let meta = std::fs::metadata(path).map_err(|e| format!("读取附件元数据失败: {e}"))?;
     if meta.len() > 50 * 1024 * 1024 {
-      return Err(format!("附件超过 50MB 上限: {raw_path}"));
+      return Err(format!("附件超过 50MB 单文件上限: {raw_path}"));
     }
-    let bytes = std::fs::read(path).map_err(|e| format!("读取附件失败: {e}"))?;
-    let name = path
+    total_bytes = total_bytes.saturating_add(meta.len());
+    if total_bytes > 60 * 1024 * 1024 {
+      return Err("所有附件总大小超过 60MB 上限".to_string());
+    }
+    let bytes = tokio::fs::read(&canon)
+      .await
+      .map_err(|e| format!("读取附件失败: {e}"))?;
+    let name = canon
       .file_name()
       .and_then(|s| s.to_str())
       .unwrap_or("attachment")
       .to_string();
-    let mime_type = SessionManager::mime_from_cache_filename(&name).to_string();
-    let data_base64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    let mime_type = if image_only {
+      detect_image_magic_mime(&bytes)
+        .ok_or_else(|| format!("视频参考图仅支持有效图片文件（PNG/JPEG/WebP/GIF/BMP），文件「{name}」内容校验未通过"))?
+        .to_string()
+    } else {
+      detect_image_magic_mime(&bytes)
+        .map(ToString::to_string)
+        .unwrap_or_else(|| SessionManager::mime_from_cache_filename(&name).to_string())
+    };
+    let size = bytes.len();
+    let data_base64 = tokio::task::spawn_blocking(move || {
+      base64::engine::general_purpose::STANDARD.encode(&bytes)
+    })
+    .await
+    .map_err(|e| format!("附件编码失败: {e}"))?;
     out.push(crate::protocol_client::DirectUploadAttachment {
       name,
       mime_type,
       data_base64,
-      size: bytes.len(),
+      size,
       local_path: None,
       extracted_text: None,
     });
@@ -1459,6 +1646,47 @@ fn status_to_str(status: GroupReplyStatus) -> &'static str {
   }
 }
 
+fn media_items_to_mcp_json_with_dir(
+  cache_dir: Option<&std::path::Path>,
+  media: &[crate::storage::GroupMediaAttachment],
+) -> (Vec<Value>, Vec<bool>) {
+  let mut items = Vec::with_capacity(media.len());
+  let mut local_ready_flags = Vec::with_capacity(media.len());
+  for m in media {
+    let local_abs = m.local_path.as_deref().and_then(|lp| {
+      let clean_lp = lp.trim();
+      if clean_lp.is_empty() {
+        return None;
+      }
+      let p = cache_dir?.join(clean_lp);
+      std::fs::metadata(&p)
+        .ok()
+        .filter(|md| md.is_file() && md.len() > 0)
+        .map(|_| p.to_string_lossy().into_owned())
+    });
+    let local_ready = local_abs.is_some();
+    local_ready_flags.push(local_ready);
+    // P0 security redaction: NEVER return signed CDN query parameters or credentials via MCP
+    let remote_source = crate::protocol_client::sanitize_url_for_mcp(&m.url);
+    let cache_error = if !local_ready {
+      Some("远端媒体尚未落盘或本地缓存失败，可调用 diehao_sync_task 重试")
+    } else {
+      None
+    };
+    items.push(json!({
+      "kind": m.kind,
+      "name": m.name,
+      "mime_type": m.mime_type,
+      "remote_source": remote_source,
+      "local_path": local_abs,
+      "local_ready": local_ready,
+      "cache_error": cache_error,
+      "size_bytes": m.size_bytes,
+    }));
+  }
+  (items, local_ready_flags)
+}
+
 fn media_items_to_mcp_json(
   app: &AppHandle,
   media: &[crate::storage::GroupMediaAttachment],
@@ -1468,38 +1696,35 @@ fn media_items_to_mcp_json(
     .app_data_dir()
     .ok()
     .map(|d| d.join("media_cache"));
-  media
+  media_items_to_mcp_json_with_dir(cache_dir.as_deref(), media).0
+}
+
+fn prune_mcp_task_map(map: &mut HashMap<String, LocalMcpTaskRecord>, max_entries: usize) {
+  if map.len() <= max_entries {
+    return;
+  }
+  // Evict oldest COMPLETED tasks first; only touch active tasks if all entries are still active
+  let mut entries: Vec<(String, bool, u64)> = map
     .iter()
-    .map(|m| {
-      let local_abs = m.local_path.as_deref().and_then(|lp| {
-        let p = cache_dir.as_ref()?.join(lp);
-        p.exists().then(|| p.to_string_lossy().into_owned())
-      });
-      json!({
-        "kind": m.kind,
-        "name": m.name,
-        "mime_type": m.mime_type,
-        "url": m.url,
-        "local_path": local_abs,
-        "size_bytes": m.size_bytes,
-      })
-    })
-    .collect()
+    .map(|(k, v)| (k.clone(), v.completed, v.created_at_ms))
+    .collect();
+  entries.sort_by_key(|(_, completed, ts)| (!*completed, *ts));
+  let drop_n = entries.len().saturating_sub(max_entries);
+  for (k, _, _) in entries.into_iter().take(drop_n) {
+    map.remove(&k);
+  }
 }
 
 async fn store_mcp_task(tasks: &LocalMcpTaskMap, rec: LocalMcpTaskRecord) {
   let mut guard = tasks.lock().await;
   guard.insert(rec.task_id.clone(), rec);
-  if guard.len() > 100 {
-    let mut entries: Vec<(String, u64)> = guard
-      .iter()
-      .map(|(k, v)| (k.clone(), v.created_at_ms))
-      .collect();
-    entries.sort_by_key(|(_, ts)| *ts);
-    let drop_n = entries.len().saturating_sub(100);
-    for (k, _) in entries.into_iter().take(drop_n) {
-      guard.remove(&k);
-    }
+  prune_mcp_task_map(&mut guard, 100);
+}
+
+async fn mark_mcp_task_completed(tasks: &LocalMcpTaskMap, task_id: &str, completed: bool) {
+  let mut guard = tasks.lock().await;
+  if let Some(rec) = guard.get_mut(task_id) {
+    rec.completed = completed;
   }
 }
 
@@ -1508,32 +1733,28 @@ async fn snapshot_task_result(
   mgr: &SessionManager,
   rec: &LocalMcpTaskRecord,
 ) -> Value {
-  let snap = mgr.get_snapshot().await;
   if rec.kind == "direct" {
-    let chat_opt = snap.cue_direct_chats.iter().find(|c| {
-      c.provider_id
-        .as_ref()
-        .map(|p| p.as_str())
-        .unwrap_or("cue")
-        == rec.provider_id
-        && c.account_uuid == rec.account_uuid
-    });
-    let turn_msgs: Vec<&crate::storage::GroupChatMessage> = chat_opt
-      .map(|c| {
-        let active = collect_direct_turn_messages(&c.messages, &rec.assistant_msg_id);
-        if !active.is_empty() {
-          active
-        } else {
-          c.archived_topics
-            .iter()
-            .find_map(|t| {
-              let found = collect_direct_turn_messages(&t.messages, &rec.assistant_msg_id);
-              if found.is_empty() { None } else { Some(found) }
-            })
-            .unwrap_or_default()
-        }
-      })
-      .unwrap_or_default();
+    let (all_msgs, binding) = mgr
+      .get_direct_task_messages_and_binding(&rec.provider_id, &rec.account_uuid, &rec.assistant_msg_id)
+      .await;
+    let turn_msgs = collect_direct_turn_messages(&all_msgs, &rec.user_msg_id, &rec.assistant_msg_id);
+    let cache_dir = app.path().app_data_dir().ok().map(|d| d.join("media_cache"));
+    let exec_account = binding
+      .as_ref()
+      .and_then(|b| b.executed_account_uuid.as_ref())
+      .filter(|u| u.as_str() != rec.account_uuid.as_str())
+      .map(|u| {
+        json!({
+          "provider_id": binding.as_ref().and_then(|b| b.executed_provider_id.as_ref()).map(|p| p.as_str()).unwrap_or(&rec.provider_id),
+          "account_uuid": u,
+          "alias": binding.as_ref().and_then(|b| b.executed_account_alias.as_deref()),
+        })
+      });
+    let remote_bound = binding
+      .as_ref()
+      .is_some_and(|b| b.remote_thread_url.is_some() || b.remote_conversation_id.is_some());
+    let cancelled = binding.as_ref().is_some_and(|b| b.cancelled);
+    let submission_unknown = binding.as_ref().is_some_and(|b| b.submission_unknown);
     if !turn_msgs.is_empty() {
       let any_in_flight = turn_msgs.iter().any(|m| is_reply_in_flight(m.status));
       let latest = *turn_msgs.last().unwrap();
@@ -1547,7 +1768,6 @@ async fn snapshot_task_result(
       } else {
         latest.status
       };
-      let done = !any_in_flight;
       let mut merged_parts: Vec<String> = Vec::new();
       for m in &turn_msgs {
         let t = m.content.trim();
@@ -1555,22 +1775,57 @@ async fn snapshot_task_result(
           merged_parts.push(t.to_string());
         }
       }
-      let merged_content = merged_parts.join("\n\n");
+      let merged_content = crate::protocol_client::redact_sensitive_text(&merged_parts.join("\n\n"));
       let merged_media = merge_turn_media_attachments(&turn_msgs);
-      let media_json = media_items_to_mcp_json(app, &merged_media);
-      let media_ready = match rec.expected_media_kind.as_deref() {
+      let (media_json, local_flags) =
+        media_items_to_mcp_json_with_dir(cache_dir.as_deref(), &merged_media);
+      let remote_media_ready = match rec.expected_media_kind.as_deref() {
         Some(expected) => merged_media.iter().any(|m| m.kind == expected),
         None => !merged_media.is_empty(),
       };
-      let waiting_async_media = done
+      let local_media_ready = match rec.expected_media_kind.as_deref() {
+        Some(expected) => merged_media
+          .iter()
+          .zip(local_flags.iter())
+          .any(|(m, ok)| m.kind == expected && *ok),
+        None => local_flags.iter().any(|ok| *ok),
+      };
+      let media_ready = local_media_ready;
+      let media_cache_failed = remote_media_ready && !local_media_ready;
+      let is_refusal = is_terminal_media_refusal(&merged_content);
+      let waiting_async_media = !cancelled
+        && !submission_unknown
+        && !any_in_flight
         && effective_status == GroupReplyStatus::Done
         && rec.expected_media_kind.is_some()
-        && !media_ready
-        && !is_terminal_media_refusal(&merged_content);
+        && !local_media_ready
+        && !is_refusal;
+      let done = !any_in_flight && !waiting_async_media;
+      let phase = if cancelled {
+        "cancelled"
+      } else if effective_status == GroupReplyStatus::NeedsAuth {
+        "auth_required"
+      } else if submission_unknown {
+        "submission_unknown"
+      } else if effective_status == GroupReplyStatus::Error {
+        "failed"
+      } else if is_refusal && !local_media_ready {
+        "refused"
+      } else if media_cache_failed {
+        "downloading"
+      } else if matches!(effective_status, GroupReplyStatus::Queued | GroupReplyStatus::Sending) {
+        "submitting"
+      } else if any_in_flight || waiting_async_media {
+        "rendering"
+      } else {
+        "completed"
+      };
       let effective_error = if merged_content.is_empty() && merged_media.is_empty() {
-        latest.error.clone()
-      } else if latest.status == GroupReplyStatus::Error {
-        latest.error.clone()
+        latest.error.as_deref().map(crate::protocol_client::redact_sensitive_text)
+      } else if matches!(effective_status, GroupReplyStatus::Error | GroupReplyStatus::NeedsAuth) {
+        latest.error.as_deref().map(crate::protocol_client::redact_sensitive_text)
+      } else if media_cache_failed {
+        Some("远端媒体已生成但本地缓存落盘失败，请调用 diehao_sync_task 重试缓存".to_string())
       } else {
         None
       };
@@ -1578,16 +1833,23 @@ async fn snapshot_task_result(
         "task_id": rec.task_id,
         "kind": "direct",
         "done": done,
+        "phase": phase,
         "status": status_to_str(effective_status),
         "expected_media_kind": rec.expected_media_kind,
+        "remote_media_ready": remote_media_ready,
+        "local_media_ready": local_media_ready,
         "media_ready": media_ready,
+        "media_cache_failed": media_cache_failed,
         "waiting_async_media": waiting_async_media,
+        "remote_bound": remote_bound,
+        "cancelled": cancelled,
         "followup_message_count": turn_msgs.len().saturating_sub(1),
         "account": {
           "provider_id": rec.provider_id,
           "account_uuid": rec.account_uuid,
           "alias": rec.account_alias,
         },
+        "executed_account": exec_account,
         "content": merged_content,
         "media": media_json,
         "error": effective_error,
@@ -1597,22 +1859,30 @@ async fn snapshot_task_result(
       "task_id": rec.task_id,
       "kind": "direct",
       "done": false,
+      "phase": "pending",
       "status": "pending",
       "expected_media_kind": rec.expected_media_kind,
+      "remote_media_ready": false,
+      "local_media_ready": false,
       "media_ready": false,
+      "media_cache_failed": false,
       "waiting_async_media": false,
+      "remote_bound": remote_bound,
+      "cancelled": cancelled,
       "followup_message_count": 0,
       "account": {
         "provider_id": rec.provider_id,
         "account_uuid": rec.account_uuid,
         "alias": rec.account_alias,
       },
+      "executed_account": exec_account,
       "content": "",
       "media": [],
       "error": Value::Null,
     });
   }
 
+  let snap = mgr.get_snapshot().await;
   let group_opt = snap.group_chats.iter().find(|g| g.id == rec.group_id);
   if let Some(g) = group_opt {
     let replies: Vec<&crate::storage::GroupChatMessage> = g
@@ -1765,9 +2035,9 @@ async fn execute_diehao_mcp_tool_with_exclude(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "缺少必填参数 prompt".to_string())?;
-      let gen_options = parse_generation_options_from_mcp_args(args, is_video_tool);
+      let raw_gen_options = parse_generation_options_from_mcp_args(args, is_video_tool, None)?;
       let video_only = is_video_tool
-        || gen_options
+        || raw_gen_options
           .as_ref()
           .is_some_and(crate::protocol_client::DirectGenerationOptions::is_video_task);
       let snap_before = mgr.get_snapshot().await;
@@ -1808,7 +2078,8 @@ async fn execute_diehao_mcp_tool_with_exclude(
       if exclude_key.is_some_and(|ex| ex.provider_id.as_str() == pid && ex.uuid == target_uuid) {
         return Err("不能递归调用当前正在执行内置大脑的账号".to_string());
       }
-      let attachments = load_local_attachments_for_mcp(args)?;
+      let gen_options = parse_generation_options_from_mcp_args(args, is_video_tool, Some(&pid))?;
+      let attachments = load_local_attachments_for_mcp(args, is_video_tool).await?;
       let include_history = args
         .get("include_history")
         .and_then(|v| v.as_bool())
@@ -1880,16 +2151,18 @@ async fn execute_diehao_mcp_tool_with_exclude(
         expected_media_kind: expected_media_kind.clone(),
         prompt_hint: prompt.to_string(),
         created_at_ms: now_epoch_ms(),
+        completed: false,
       };
       store_mcp_task(tasks, rec.clone()).await;
 
-      let requested_wait_secs = args.get("wait_timeout_secs").and_then(|v| v.as_u64());
+      let requested_wait_secs = parse_strict_u64_param(args, "wait_timeout_secs")?;
       let is_async_return = tool_name == "diehao_start_task"
         || (is_video_tool && requested_wait_secs.unwrap_or(0) == 0);
       if is_async_return {
         return Ok(json!({
           "task_id": task_id,
           "status": "submitted",
+          "phase": "submitting",
           "expected_media_kind": rec.expected_media_kind,
           "account": {
             "provider_id": rec.provider_id,
@@ -1909,45 +2182,76 @@ async fn execute_diehao_mcp_tool_with_exclude(
       let mut last_remote_sync = tokio::time::Instant::now()
         .checked_sub(Duration::from_secs(10))
         .unwrap_or_else(tokio::time::Instant::now);
+      let mut last_sync_err: Option<String> = None;
       loop {
-        let cur = snapshot_task_result(app, mgr, &rec).await;
+        let mut cur = snapshot_task_result(app, mgr, &rec).await;
         let done = cur.get("done").and_then(|v| v.as_bool()).unwrap_or(false);
-        let media_ready = cur.get("media_ready").and_then(|v| v.as_bool()).unwrap_or(false);
+        let local_media_ready = cur
+          .get("local_media_ready")
+          .and_then(|v| v.as_bool())
+          .unwrap_or(false);
         let waiting_async_media = cur
           .get("waiting_async_media")
           .and_then(|v| v.as_bool())
           .unwrap_or(false);
-        let status_str = cur.get("status").and_then(|v| v.as_str()).unwrap_or("");
-        let is_error_state = matches!(status_str, "error" | "needs_auth" | "waiting_approval");
-        let ready_to_return = if !done {
-          false
-        } else if !wait_for_media || media_ready || is_error_state || !waiting_async_media {
+        let phase = cur.get("phase").and_then(|v| v.as_str()).unwrap_or("");
+        let is_terminal = matches!(
+          phase,
+          "completed" | "refused" | "auth_required" | "failed" | "cancelled" | "submission_unknown"
+        );
+        let ready_to_return = if is_terminal {
+          true
+        } else if done && (!wait_for_media || local_media_ready || !waiting_async_media) {
           true
         } else {
           false
         };
         if ready_to_return || tokio::time::Instant::now() >= deadline {
+          if is_terminal || done {
+            mark_mcp_task_completed(tasks, &rec.task_id, true).await;
+          }
+          if let (Some(err), Some(obj)) = (last_sync_err.as_ref(), cur.as_object_mut()) {
+            obj.insert("sync_error".to_string(), json!(err));
+          }
           return Ok(cur);
         }
-        if done
-          && wait_for_media
-          && waiting_async_media
+        if wait_for_media
+          && (waiting_async_media || phase == "downloading")
           && last_remote_sync.elapsed() >= Duration::from_secs(6)
         {
           last_remote_sync = tokio::time::Instant::now();
           if let Some(parsed_pid) = crate::providers::ProviderId::parse(&rec.provider_id) {
-            let _ = mgr
-              .sync_direct_task_from_remote(
+            match tokio::time::timeout_at(
+              deadline,
+              mgr.sync_direct_task_from_remote(
                 app,
                 &parsed_pid,
                 &rec.account_uuid,
                 &rec.assistant_msg_id,
                 Some(&rec.prompt_hint),
-              )
-              .await;
+              ),
+            )
+            .await
+            {
+              Ok(Ok(_)) => last_sync_err = None,
+              Ok(Err(e)) => {
+                last_sync_err = Some(crate::protocol_client::redact_sensitive_text(&e));
+              }
+              Err(_) => {
+                last_sync_err = Some("远端补拉等待超过本次 wait_timeout_secs 上限".to_string());
+              }
+            }
           }
         }
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+          if let (Some(err), Some(obj)) = (last_sync_err.as_ref(), cur.as_object_mut()) {
+            obj.insert("sync_error".to_string(), json!(err));
+          }
+          return Ok(cur);
+        }
+        let sleep_dur = (deadline - now).min(Duration::from_millis(500));
+        tokio::time::sleep(sleep_dur).await;
       }
     }
     "diehao_get_task" => {
@@ -1967,9 +2271,10 @@ async fn execute_diehao_mcp_tool_with_exclude(
         .get(task_id)
         .cloned()
         .ok_or_else(|| format!("未找到任务「{task_id}」"))?;
+      let mut sync_error: Option<String> = None;
       if sync_remote && rec.kind == "direct" && supports_video_gen_provider(&rec.provider_id) {
         if let Some(parsed_pid) = crate::providers::ProviderId::parse(&rec.provider_id) {
-          let _ = mgr
+          if let Err(err) = mgr
             .sync_direct_task_from_remote(
               app,
               &parsed_pid,
@@ -1977,10 +2282,20 @@ async fn execute_diehao_mcp_tool_with_exclude(
               &rec.assistant_msg_id,
               Some(&rec.prompt_hint),
             )
-            .await;
+            .await
+          {
+            sync_error = Some(crate::protocol_client::redact_sensitive_text(&err));
+          }
         }
       }
-      Ok(snapshot_task_result(app, mgr, &rec).await)
+      let mut out = snapshot_task_result(app, mgr, &rec).await;
+      if out.get("done").and_then(|v| v.as_bool()).unwrap_or(false) {
+        mark_mcp_task_completed(tasks, &rec.task_id, true).await;
+      }
+      if let (Some(err), Some(obj)) = (sync_error, out.as_object_mut()) {
+        obj.insert("sync_error".to_string(), json!(err));
+      }
+      Ok(out)
     }
     "diehao_sync_task" => {
       let task_id = args
@@ -1995,9 +2310,9 @@ async fn execute_diehao_mcp_tool_with_exclude(
         .get(task_id)
         .cloned()
         .ok_or_else(|| format!("未找到任务「{task_id}」"))?;
-      let synced = if rec.kind == "direct" && supports_video_gen_provider(&rec.provider_id) {
+      let (synced, sync_error) = if rec.kind == "direct" && supports_video_gen_provider(&rec.provider_id) {
         if let Some(parsed_pid) = crate::providers::ProviderId::parse(&rec.provider_id) {
-          mgr
+          match mgr
             .sync_direct_task_from_remote(
               app,
               &parsed_pid,
@@ -2005,16 +2320,26 @@ async fn execute_diehao_mcp_tool_with_exclude(
               &rec.assistant_msg_id,
               Some(&rec.prompt_hint),
             )
-            .await?
+            .await
+          {
+            Ok(changed) => (changed, None),
+            Err(err) => (false, Some(crate::protocol_client::redact_sensitive_text(&err))),
+          }
         } else {
-          false
+          (false, None)
         }
       } else {
-        false
+        (false, None)
       };
       let mut out = snapshot_task_result(app, mgr, &rec).await;
+      if out.get("done").and_then(|v| v.as_bool()).unwrap_or(false) {
+        mark_mcp_task_completed(tasks, &rec.task_id, true).await;
+      }
       if let Some(obj) = out.as_object_mut() {
         obj.insert("synced".to_string(), json!(synced));
+        if let Some(err) = sync_error {
+          obj.insert("sync_error".to_string(), json!(err));
+        }
       }
       Ok(out)
     }
@@ -2095,7 +2420,7 @@ async fn execute_diehao_mcp_tool_with_exclude(
       };
       let group_id = group.id.clone();
       let group_name = group.name.clone();
-      let attachments = load_local_attachments_for_mcp(args)?;
+      let attachments = load_local_attachments_for_mcp(args, false).await?;
       let (_snap_after, user_msg_id) = mgr
         .send_group_message_inner(
           app,
@@ -2123,12 +2448,11 @@ async fn execute_diehao_mcp_tool_with_exclude(
         expected_media_kind: None,
         prompt_hint: content.to_string(),
         created_at_ms: now_epoch_ms(),
+        completed: false,
       };
       store_mcp_task(tasks, rec.clone()).await;
 
-      let wait_secs = args
-        .get("wait_timeout_secs")
-        .and_then(|v| v.as_u64())
+      let wait_secs = parse_strict_u64_param(args, "wait_timeout_secs")?
         .unwrap_or(90)
         .min(600);
       if wait_secs == 0 {
@@ -2145,9 +2469,16 @@ async fn execute_diehao_mcp_tool_with_exclude(
         if cur.get("done").and_then(|v| v.as_bool()).unwrap_or(false)
           || tokio::time::Instant::now() >= deadline
         {
+          if cur.get("done").and_then(|v| v.as_bool()).unwrap_or(false) {
+            mark_mcp_task_completed(tasks, &rec.task_id, true).await;
+          }
           return Ok(cur);
         }
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+          return Ok(cur);
+        }
+        tokio::time::sleep((deadline - now).min(Duration::from_millis(500))).await;
       }
     }
     "diehao_list_notes" => {
@@ -2857,7 +3188,7 @@ async fn handle_local_mcp_http(
             "jsonrpc": "2.0",
             "id": id,
             "result": {
-              "content": [{ "type": "text", "text": err }],
+              "content": [{ "type": "text", "text": crate::protocol_client::redact_sensitive_text(&err) }],
               "isError": true
             }
           }),
@@ -3189,13 +3520,228 @@ done
       mk_msg("u2", "user", "下一轮问题", vec![]),
       mk_msg("a3", "assistant", "下一轮回复", vec![]),
     ];
-    let turn = collect_direct_turn_messages(&msgs, "a1");
+    let turn = collect_direct_turn_messages(&msgs, "u1", "a1");
     assert_eq!(turn.len(), 2);
     assert_eq!(turn[0].id, "a1");
     assert_eq!(turn[1].id, "cue-a2");
     let merged = merge_turn_media_attachments(&turn);
     assert_eq!(merged.len(), 1);
     assert_eq!(merged[0].local_path.as_deref(), Some("cached123.mp4"));
+
+    // Cross-turn follow-up with reply_to_id pointing back to turn 1 is linked to turn 1, NOT turn 2
+    let mut late_vid_msg = mk_msg("cue-late", "assistant", "延迟成片", vec![vid]);
+    late_vid_msg.reply_to_id = Some("a1".to_string());
+    let cross_turn_msgs = vec![
+      mk_msg("u1", "user", "任务1", vec![]),
+      mk_msg("a1", "assistant", "好，我看看。", vec![]),
+      mk_msg("u2", "user", "任务2", vec![]),
+      mk_msg("a2", "assistant", "任务2回复", vec![]),
+      late_vid_msg,
+    ];
+    let t1 = collect_direct_turn_messages(&cross_turn_msgs, "u1", "a1");
+    assert_eq!(t1.len(), 2);
+    assert_eq!(t1[1].id, "cue-late");
+    let t2 = collect_direct_turn_messages(&cross_turn_msgs, "u2", "a2");
+    assert_eq!(t2.len(), 1);
+    assert_eq!(t2[0].id, "a2");
+  }
+
+  #[test]
+  fn mcp_media_redacts_signed_urls_and_requires_non_empty_cached_file() {
+    let tmp_dir = std::env::temp_dir().join(format!("diehao_mcp_media_test_{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    std::fs::write(tmp_dir.join("ok.mp4"), b"ftypisom123456").unwrap();
+    std::fs::write(tmp_dir.join("empty.mp4"), b"").unwrap();
+
+    let signed_url = "https://private-us-east-1.manuscdn.com/sessionFile/xyz/cat.mp4?Policy=SECRET_POLICY&Key-Pair-Id=K123&Signature=SECRET_SIG";
+    let items = vec![
+      crate::storage::GroupMediaAttachment {
+        kind: "video".to_string(),
+        url: signed_url.to_string(),
+        mime_type: Some("video/mp4".to_string()),
+        name: Some("cat.mp4".to_string()),
+        local_path: Some("ok.mp4".to_string()),
+        text_preview: None,
+        size_bytes: Some(14),
+        sync_blob_sha256: None,
+      },
+      crate::storage::GroupMediaAttachment {
+        kind: "video".to_string(),
+        url: signed_url.to_string(),
+        mime_type: Some("video/mp4".to_string()),
+        name: Some("empty.mp4".to_string()),
+        local_path: Some("empty.mp4".to_string()),
+        text_preview: None,
+        size_bytes: Some(0),
+        sync_blob_sha256: None,
+      },
+      crate::storage::GroupMediaAttachment {
+        kind: "video".to_string(),
+        url: signed_url.to_string(),
+        mime_type: Some("video/mp4".to_string()),
+        name: Some("missing.mp4".to_string()),
+        local_path: None,
+        text_preview: None,
+        size_bytes: None,
+        sync_blob_sha256: None,
+      },
+    ];
+    let (json_items, flags) = media_items_to_mcp_json_with_dir(Some(&tmp_dir), &items);
+    assert_eq!(flags, vec![true, false, false]);
+    let raw = serde_json::to_string(&json_items).unwrap();
+    assert!(!raw.contains("SECRET_POLICY"));
+    assert!(!raw.contains("SECRET_SIG"));
+    assert!(!raw.contains("Key-Pair-Id"));
+    assert_eq!(json_items[0]["local_ready"], true);
+    assert!(json_items[0]["url"].is_null());
+    assert_eq!(
+      json_items[0]["remote_source"],
+      "https://private-us-east-1.manuscdn.com/sessionFile/xyz/cat.mp4"
+    );
+    assert_eq!(json_items[1]["local_ready"], false);
+    assert!(json_items[1]["local_path"].is_null());
+    assert_eq!(json_items[2]["local_ready"], false);
+    assert!(json_items[2]["cache_error"].is_string());
+
+    // Cue media upgrade test: 1 preview image -> 1 video (same len == 1) must detect upgrade
+    let prev_img = vec![crate::storage::GroupMediaAttachment {
+      kind: "image".to_string(),
+      url: "https://cdn.example.com/preview.png?Policy=abc".to_string(),
+      mime_type: Some("image/png".to_string()),
+      name: Some("preview.png".to_string()),
+      local_path: Some("ok.mp4".to_string()),
+      text_preview: None,
+      size_bytes: Some(14),
+      sync_blob_sha256: None,
+    }];
+    let new_vid = vec![items[0].clone()];
+    let (merged, changed) = SessionManager::merge_cue_media_items(&prev_img, new_vid, &tmp_dir);
+    assert!(changed);
+    assert_eq!(merged.len(), 1);
+    assert_eq!(merged[0].kind, "video");
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+  }
+
+  #[test]
+  fn resolve_target_account_enforces_provider_and_auth_strictly() {
+    let mk_acc = |pid: crate::providers::ProviderId, uuid: &str, alias: &str, auth: AuthState| AccountRecord {
+      provider_id: pid,
+      uuid: uuid.to_string(),
+      alias: alias.to_string(),
+      account_email: None,
+      group_name: None,
+      created_at_ms: 0,
+      auto_alias: false,
+      proxy_url: None,
+      proxy_via_relay: false,
+      proxy_relay_url: None,
+      proxy_skip_system_proxy: false,
+      proxy_pool_id: None,
+      proxy_pool_node_id: None,
+      proxy_session_nonce: None,
+      timezone: None,
+      avatar_url: None,
+      quota_text: None,
+      quota_percent: Some(10),
+      quota_detail: None,
+      auth_state: auth,
+      auth_updated_at_ms: 0,
+      cookie_expires_at_ms: None,
+      cookie_session_only: false,
+      lightweight_chat: false,
+      cue_agents: vec![],
+      active_cue_agent_uid: None,
+      video_quota_cooldown_until_ms: None,
+      video_quota_cooldown_kind: None,
+      video_quota_cooldown_reason: None,
+      video_quota_streak: 0,
+      video_completed_timestamps_ms: Vec::new(),
+      video_observed_daily_cap: None,
+    };
+    let accounts = vec![
+      mk_acc(crate::providers::ProviderId::muse(), "u-muse", "StudioMain", AuthState::Authenticated),
+      mk_acc(crate::providers::ProviderId::xiaodou(), "u-xd-off", "StudioBackup", AuthState::LoggedOut),
+    ];
+    // Fuzzy alias must NOT match Muse account when provider_id="xiaodou" is requested
+    assert!(resolve_target_account(&accounts, None, Some("Studio"), Some("xiaodou"), true).is_err());
+    // Explicit UUID + mismatched provider_id must error
+    assert!(resolve_target_account(&accounts, Some("u-muse"), None, Some("xiaodou"), true).is_err());
+    // Logged-out account by UUID must error
+    assert!(resolve_target_account(&accounts, Some("u-xd-off"), None, Some("xiaodou"), true).is_err());
+    // Matching provider + online succeeds
+    let ok = resolve_target_account(&accounts, None, Some("Studio"), Some("muse"), true).unwrap();
+    assert_eq!(ok.uuid, "u-muse");
+  }
+
+  #[test]
+  fn strict_mcp_generation_params_and_completed_first_task_pruning() {
+    assert!(parse_generation_options_from_mcp_args(&json!({"duration_secs": 5.5}), true, Some("xiaodou")).is_err());
+    assert!(parse_generation_options_from_mcp_args(&json!({"duration_secs": 30}), true, Some("xiaodou")).is_err());
+    assert!(parse_generation_options_from_mcp_args(&json!({"aspect_ratio": "7:5"}), true, Some("xiaodou")).is_err());
+    assert!(parse_generation_options_from_mcp_args(&json!({"video_model": "bad_model"}), true, Some("xiaodou")).is_err());
+    assert!(parse_generation_options_from_mcp_args(&json!({"task_type": "audio"}), false, None).is_err());
+    let valid = parse_generation_options_from_mcp_args(
+      &json!({"video_model": "seedance_v2.0_mini", "duration_secs": 5, "aspect_ratio": "16:9", "watermark_free": false}),
+      true,
+      Some("xiaodou"),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(valid.watermark_free, Some(false));
+
+    // Task pruning evicts completed tasks before active tasks
+    let mut map = HashMap::new();
+    let mk_task = |id: &str, ts: u64, completed: bool| LocalMcpTaskRecord {
+      task_id: id.to_string(),
+      kind: "direct".to_string(),
+      provider_id: "xiaodou".to_string(),
+      account_uuid: "u1".to_string(),
+      account_alias: "a1".to_string(),
+      group_id: String::new(),
+      user_msg_id: String::new(),
+      assistant_msg_id: id.to_string(),
+      expected_media_kind: Some("video".to_string()),
+      prompt_hint: String::new(),
+      created_at_ms: ts,
+      completed,
+    };
+    map.insert("active_old".to_string(), mk_task("active_old", 1, false));
+    map.insert("done_mid".to_string(), mk_task("done_mid", 2, true));
+    map.insert("active_new".to_string(), mk_task("active_new", 3, false));
+    prune_mcp_task_map(&mut map, 2);
+    assert!(map.contains_key("active_old"));
+    assert!(map.contains_key("active_new"));
+    assert!(!map.contains_key("done_mid"));
+  }
+
+  #[tokio::test]
+  async fn load_local_attachments_rejects_unc_traversal_and_non_images_for_video() {
+    assert!(load_local_attachments_for_mcp(&json!({"attachment_paths": ["\\\\server\\share\\x.png"]}), true).await.is_err());
+    assert!(load_local_attachments_for_mcp(&json!({"attachment_paths": ["relative/x.png"]}), true).await.is_err());
+
+    let tmp_dir = std::env::temp_dir().join(format!("diehao_att_test_{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let txt_path = tmp_dir.join("note.txt");
+    std::fs::write(&txt_path, b"not an image").unwrap();
+    let png_path = tmp_dir.join("valid.png");
+    std::fs::write(&png_path, b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR").unwrap();
+
+    // Non-image rejected when image_only=true
+    assert!(
+      load_local_attachments_for_mcp(&json!({"attachment_paths": [txt_path.to_string_lossy()]}), true)
+        .await
+        .is_err()
+    );
+    // Valid PNG accepted when image_only=true
+    let ok = load_local_attachments_for_mcp(&json!({"attachment_paths": [png_path.to_string_lossy()]}), true)
+      .await
+      .unwrap()
+      .unwrap();
+    assert_eq!(ok.len(), 1);
+    assert_eq!(ok[0].mime_type, "image/png");
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
   }
 
   #[test]
