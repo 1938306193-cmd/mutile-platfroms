@@ -1098,19 +1098,86 @@ impl SessionManager {
     remote_msgs: Vec<crate::protocol_cue::CueRemoteMessage>,
     latest_event_id: Option<String>,
     only_assistant_push: bool,
-  ) {
+  ) -> bool {
+    let (app_data_dir, already_cached_by_remote_id) = {
+      let locked = self.inner.lock().await;
+      let cache_dir = locked.app_data_dir.join("media_cache");
+      let mut cached_map: HashMap<String, Vec<GroupMediaAttachment>> = HashMap::new();
+      if let Some(chat) = locked.store.cue_direct_chats.iter().find(|c| {
+        c.provider_id.as_ref().unwrap_or(&ProviderId::cue()) == &ProviderId::cue()
+          && c.account_uuid == uuid
+      }) {
+        for lm in &chat.messages {
+          let Some(ref rid) = lm.remote_id else {
+            continue;
+          };
+          if !lm.media.is_empty()
+            && lm.media.iter().all(|item| {
+              item
+                .local_path
+                .as_deref()
+                .is_some_and(|lp| !lp.is_empty() && cache_dir.join(lp).is_file())
+            })
+          {
+            cached_map.insert(rid.clone(), lm.media.clone());
+          }
+        }
+      }
+      (locked.app_data_dir.clone(), cached_map)
+    };
+
     let mut prepared = Vec::with_capacity(remote_msgs.len());
     for m in remote_msgs {
-      let media = if !m.attachments.is_empty() {
-        crate::protocol_cue::convert_attachments_to_media(
+      let media = if let Some(cached) = already_cached_by_remote_id.get(&m.id) {
+        if cached.len() >= m.attachments.len() {
+          cached.clone()
+        } else {
+          let raw_media = crate::protocol_cue::convert_attachments_to_media(
+            proxy_url,
+            cookie_header.unwrap_or_default(),
+            &m.content,
+            m.attachments.clone(),
+          )
+          .await;
+          Self::cache_group_media_attachments(
+            &app_data_dir,
+            &ProviderId::cue(),
+            proxy_url,
+            cookie_header.unwrap_or_default(),
+            raw_media,
+          )
+          .await
+        }
+      } else if !m.attachments.is_empty() {
+        let raw_media = crate::protocol_cue::convert_attachments_to_media(
           proxy_url,
           cookie_header.unwrap_or_default(),
           &m.content,
           m.attachments.clone(),
         )
+        .await;
+        Self::cache_group_media_attachments(
+          &app_data_dir,
+          &ProviderId::cue(),
+          proxy_url,
+          cookie_header.unwrap_or_default(),
+          raw_media,
+        )
         .await
       } else {
-        crate::protocol_client::extract_markdown_media(&m.content)
+        let md_media = crate::protocol_client::extract_markdown_media(&m.content);
+        if md_media.is_empty() {
+          md_media
+        } else {
+          Self::cache_group_media_attachments(
+            &app_data_dir,
+            &ProviderId::cue(),
+            proxy_url,
+            cookie_header.unwrap_or_default(),
+            md_media,
+          )
+          .await
+        }
       };
       prepared.push((m, media));
     }
@@ -1127,13 +1194,13 @@ impl SessionManager {
         .iter()
         .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
       else {
-        return;
+        return false;
       };
       if acc.auth_state != AuthState::Authenticated {
-        return;
+        return false;
       }
       if Self::is_active_cue_role_custom(acc) {
-        return;
+        return false;
       }
       let alias = acc.alias.clone();
       let acc_tz = acc.timezone.clone();
@@ -1152,7 +1219,7 @@ impl SessionManager {
         Some(p) => p,
         None => {
           if prepared.is_empty() && thread_url.is_none() && latest_event_id.is_none() {
-            return;
+            return false;
           }
           locked.store.cue_direct_chats.push(CueDirectChatRecord {
             provider_id: None,
@@ -1233,21 +1300,27 @@ impl SessionManager {
             .iter_mut()
             .find(|lm| lm.remote_id.as_deref() == Some(m.id.as_str()))
           {
-            if existing.status == GroupReplyStatus::Done
+            let text_upgraded = existing.status == GroupReplyStatus::Done
               && !clean_text.is_empty()
               && clean_text != existing.content.trim()
-              && clean_text.len() >= existing.content.trim().len()
-            {
+              && clean_text.len() >= existing.content.trim().len();
+            let media_upgraded = !media.is_empty()
+              && (existing.media.is_empty()
+                || media.len() > existing.media.len()
+                || (existing.media.iter().any(|x| x.local_path.is_none())
+                  && media.iter().any(|x| x.local_path.is_some())));
+            if text_upgraded {
               existing.content = clean_text.clone();
-              if !media.is_empty() {
-                existing.media = media;
-              }
               if only_assistant_push
                 && m.role == "assistant"
                 && !crate::desktop_tools::parse_desktop_action_blocks(&existing.content).is_empty()
               {
                 desktop_action_target = Some((existing.id.clone(), existing.content.clone()));
               }
+              dirty = true;
+            }
+            if media_upgraded {
+              existing.media = media;
               dirty = true;
             }
             continue;
@@ -1278,7 +1351,11 @@ impl SessionManager {
             if lm.status == GroupReplyStatus::Done && clean_text.len() > lm.content.trim().len() {
               lm.content = clean_text;
             }
-            if !media.is_empty() && lm.media.is_empty() {
+            if !media.is_empty()
+              && (lm.media.is_empty()
+                || (lm.media.iter().any(|x| x.local_path.is_none())
+                  && media.iter().any(|x| x.local_path.is_some())))
+            {
               lm.media = media;
             }
             dirty = true;
@@ -1376,10 +1453,10 @@ impl SessionManager {
       }
 
       if !dirty {
-        return;
+        return false;
       }
       if locked.persist().is_err() {
-        return;
+        return false;
       }
       self.mark_store_dirty();
       (Some(Self::snapshot_from_locked(&locked)), notify_msg, desktop_action_target, acc_tz)
@@ -1419,12 +1496,22 @@ impl SessionManager {
             .await;
         });
       }
+      return true;
     }
+    false
   }
 
   pub async fn sync_cue_direct_messages(self: &Arc<Self>, app: &AppHandle, raw_uuid: &str) {
+    let _ = self.sync_cue_direct_messages_with_result(app, raw_uuid).await;
+  }
+
+  pub async fn sync_cue_direct_messages_with_result(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    raw_uuid: &str,
+  ) -> Result<bool, String> {
     let Some(uuid) = normalize_uuid(raw_uuid) else {
-      return;
+      return Err("无效的账号 UUID".to_string());
     };
     let key = AccountKey {
       provider_id: ProviderId::cue(),
@@ -1438,17 +1525,15 @@ impl SessionManager {
         .iter()
         .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
       else {
-        return;
+        return Err("未找到对应的 Cue 账号".to_string());
       };
       if acc.auth_state != AuthState::Authenticated {
-        return;
+        return Err("Cue 账号未登录".to_string());
       }
       if Self::is_active_cue_role_custom(acc) {
-        return;
+        return Ok(false);
       }
-      let Ok(proxy) = Self::resolve_account_effective_proxy(&locked.store, acc) else {
-        return;
-      };
+      let proxy = Self::resolve_account_effective_proxy(&locked.store, acc)?;
       let thread = locked
         .store
         .cue_direct_chats
@@ -1459,7 +1544,7 @@ impl SessionManager {
     };
     let cookie_header = self.read_cue_cookie_header_for_key(app, &key).await.unwrap_or_default();
     if crate::protocol_cue::extract_cue_token(&cookie_header).is_none() {
-      return;
+      return Err("缺少 Cue 登录凭据".to_string());
     }
     match crate::protocol_cue::fetch_session_messages(
       proxy_url.as_ref(),
@@ -1469,7 +1554,7 @@ impl SessionManager {
     .await
     {
       crate::protocol_client::ProtocolOutcome::Ok((_, thread_url, msgs, latest_id)) => {
-        self
+        let changed = self
           .merge_cue_remote_messages(
             app,
             &uuid,
@@ -1481,13 +1566,16 @@ impl SessionManager {
             false,
           )
           .await;
+        Ok(changed)
       }
-      crate::protocol_client::ProtocolOutcome::NeedsAuth(_) => {
+      crate::protocol_client::ProtocolOutcome::NeedsAuth(msg) => {
         self
           .apply_logged_out_state_with_reason(app, key, 0, "cue_sync_messages_needs_auth")
           .await;
+        Err(msg)
       }
-      _ => {}
+      crate::protocol_client::ProtocolOutcome::FallbackWebView(err) => Err(err),
+      crate::protocol_client::ProtocolOutcome::NeedsApproval { approval, .. } => Err(approval.summary),
     }
   }
 

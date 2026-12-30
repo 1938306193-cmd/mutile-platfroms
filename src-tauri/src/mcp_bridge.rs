@@ -820,6 +820,8 @@ struct LocalMcpTaskRecord {
   group_id: String,
   user_msg_id: String,
   assistant_msg_id: String,
+  expected_media_kind: Option<String>,
+  prompt_hint: String,
   created_at_ms: u64,
 }
 
@@ -919,7 +921,7 @@ pub fn diehao_tools_to_mcp_list() -> Vec<Value> {
     }),
     json!({
       "name": "diehao_ask_account",
-      "description": "调用叠号中的指定 AI 账号（或按平台自动优选在线且额度充足的账号）发送消息并等待回复。支持传入本地附件路径（参考图/文档）。",
+      "description": "调用叠号中的指定 AI 账号（或按平台自动优选在线且额度充足的账号）发送消息并等待回复。支持传入本地附件路径（参考图/文档），以及可选的生图/生视频结构化参数（task_type / video_model / duration_secs / aspect_ratio / wait_for_media）。",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -932,6 +934,30 @@ pub fn diehao_tools_to_mcp_list() -> Vec<Value> {
             "items": { "type": "string" },
             "description": "可选，本地附件文件绝对路径列表（最多 6 个，单文件不超过 50MB）。"
           },
+          "task_type": {
+            "type": "string",
+            "description": "可选，任务类型：chat / image / video。设为 video 时豆包（xiaodou）将走网页版视频生成协议（chat_ability=17 / 图生视频），Cue / Muse 会自动附带时长与比例要求并追踪异步推片。"
+          },
+          "video_model": {
+            "type": "string",
+            "description": "可选，视频/生图模型标识。豆包视频支持 seedance_v2.0_mini（默认免费档）/ seedance_v2.0（Fast）/ seedance_v2.0_std（2.0）/ seedance_v2.5。"
+          },
+          "duration_secs": {
+            "type": "number",
+            "description": "可选，目标视频时长（秒），如 5 / 10 / 15。"
+          },
+          "aspect_ratio": {
+            "type": "string",
+            "description": "可选，画幅比例，如 16:9 / 9:16 / 1:1 / 3:4 / 4:3 / 21:9。"
+          },
+          "watermark_free": {
+            "type": "boolean",
+            "description": "可选，豆包视频是否优先尝试无水印接口下载（默认 true，不可用时自动兜底原链）。"
+          },
+          "wait_for_media": {
+            "type": "boolean",
+            "description": "可选，是否持续轮询远端会话直到异步媒体（视频/图片）落盘；当 task_type 为 video/image 时默认 true。"
+          },
           "include_history": {
             "type": "boolean",
             "description": "可选，是否把本地近期聊天记录拼接到本次提示词中。传 false 原样直发 prompt；不传时 Muse 默认跟随叠号设置（默认关闭，使用 Muse 服务端自带会话记忆），外部无状态 Agent 默认开启。"
@@ -943,7 +969,7 @@ pub fn diehao_tools_to_mcp_list() -> Vec<Value> {
     }),
     json!({
       "name": "diehao_start_task",
-      "description": "异步提交耗时任务（如生图、图生视频）到叠号指定账号，立即返回 task_id，后续可用 diehao_get_task 轮询进度与本地成片路径。",
+      "description": "异步提交耗时任务（如生图、文生视频、图生视频）到叠号指定账号，立即返回 task_id，后续可用 diehao_get_task(sync_remote=true) 或 diehao_sync_task 轮询进度与本地成片路径。",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -956,6 +982,26 @@ pub fn diehao_tools_to_mcp_list() -> Vec<Value> {
             "items": { "type": "string" },
             "description": "可选，本地附件文件绝对路径列表（最多 6 个）。"
           },
+          "task_type": {
+            "type": "string",
+            "description": "可选，任务类型：chat / image / video。"
+          },
+          "video_model": {
+            "type": "string",
+            "description": "可选，视频/生图模型（豆包支持 seedance_v2.0_mini / seedance_v2.0 / seedance_v2.0_std / seedance_v2.5）。"
+          },
+          "duration_secs": {
+            "type": "number",
+            "description": "可选，目标视频时长（秒），如 5 / 10 / 15。"
+          },
+          "aspect_ratio": {
+            "type": "string",
+            "description": "可选，画幅比例，如 16:9 / 9:16 / 1:1 / 3:4 / 4:3 / 21:9。"
+          },
+          "watermark_free": {
+            "type": "boolean",
+            "description": "可选，豆包视频是否优先尝试无水印接口下载（默认 true）。"
+          },
           "include_history": {
             "type": "boolean",
             "description": "可选，是否把本地近期聊天记录拼接到本次提示词中。传 false 原样直发 prompt；不传时 Muse 默认跟随叠号设置（默认关闭，使用 Muse 服务端自带会话记忆），外部无状态 Agent 默认开启。"
@@ -965,20 +1011,59 @@ pub fn diehao_tools_to_mcp_list() -> Vec<Value> {
       }
     }),
     json!({
+      "name": "diehao_generate_video",
+      "description": "专用视频生成工具：统一调度叠号中的 Muse / Cue / 豆包（xiaodou）账号生成文生视频或图生视频，支持模型、时长、画幅比例、参考图与无水印优先下载，自动聚合异步推片并缓存为本地 MP4 路径。默认 wait_timeout_secs=0 立即异步返回 task_id（推荐配合 diehao_get_task(sync_remote=true) 轮询，避免客户端超时）；传入 5~600 可阻塞等待成片落盘。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "prompt": { "type": "string", "description": "视频画面与动作提示词。" },
+          "provider_id": { "type": "string", "description": "可选，指定视频平台：xiaodou（豆包 Seedance）/ cue（Cue MiniMax H3）/ muse（Meta Muse）。不传时自动优选可用在线视频账号。" },
+          "account_uuid": { "type": "string", "description": "可选，精确指定账号 UUID。" },
+          "alias": { "type": "string", "description": "可选，按账号别名匹配。" },
+          "attachment_paths": {
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "可选，图生视频/多图参考的本地图片绝对路径列表（最多 6 张）。"
+          },
+          "video_model": {
+            "type": "string",
+            "description": "可选，视频模型。豆包默认 seedance_v2.0_mini（免费档），可选 seedance_v2.0（Fast）/ seedance_v2.0_std（2.0）/ seedance_v2.5。"
+          },
+          "duration_secs": {
+            "type": "number",
+            "description": "可选，视频时长（秒），豆包默认 5（支持 5/10），Cue/Muse 可指定 5~15。"
+          },
+          "aspect_ratio": {
+            "type": "string",
+            "description": "可选，画幅比例，如 16:9 / 9:16 / 1:1 / 3:4 / 4:3 / 21:9。"
+          },
+          "watermark_free": {
+            "type": "boolean",
+            "description": "可选，豆包视频是否优先使用无水印接口下载（默认 true）。"
+          },
+          "wait_timeout_secs": {
+            "type": "number",
+            "description": "可选，等待成片落盘的超时秒数（默认 0 立即返回 task_id；传入 5~600 则持续同步等待直到视频落盘或超时）。"
+          }
+        },
+        "required": ["prompt"]
+      }
+    }),
+    json!({
       "name": "diehao_get_task",
-      "description": "根据 task_id 查询通过 diehao_start_task / diehao_ask_account / diehao_send_group 提交的任务状态、文本回复与已缓存媒体的绝对路径。可选传入 sync_remote=true 主动从远端会话（如 Muse /chat/history）补拉最新成片与回复。",
+      "description": "根据 task_id 查询通过 diehao_start_task / diehao_ask_account / diehao_generate_video / diehao_send_group 提交的任务状态、文本回复与已缓存媒体的本地绝对路径。传入 sync_remote=true 可主动从 Muse / Cue / 豆包（xiaodou）远端会话补拉最新异步成片并自动落盘。",
       "inputSchema": {
         "type": "object",
         "properties": {
           "task_id": { "type": "string", "description": "任务 ID。" },
-          "sync_remote": { "type": "boolean", "description": "可选，设为 true 时主动从远端会话补拉最新回复与异步生成媒体并自动落盘。" }
+          "sync_remote": { "type": "boolean", "description": "可选，设为 true 时主动从远端会话补拉最新回复与异步生成媒体（支持 Muse / Cue / 豆包）并自动落盘。" }
         },
         "required": ["task_id"]
       }
     }),
     json!({
       "name": "diehao_sync_task",
-      "description": "主动从远端会话（如 Muse /chat/history）同步指定任务的最新回复与异步生成媒体（如视频/图片），自动落盘缓存并返回更新后的本地文件路径。",
+      "description": "主动从远端会话（支持 Muse / Cue / 豆包 xiaodou）同步指定任务的最新回复与异步生成媒体（如视频/图片），自动落盘缓存并返回更新后的本地文件路径。",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -1060,12 +1145,16 @@ fn account_capabilities_for_provider(pid: &str) -> Vec<&'static str> {
   match pid {
     "muse" => vec!["text", "image_gen", "video_gen", "attachment"],
     "hark" => vec!["text", "image_gen", "attachment"],
-    "cue" => vec!["text", "attachment"],
-    "xiaodou" => vec!["text", "image_gen", "attachment"],
+    "cue" => vec!["text", "image_gen", "video_gen", "attachment"],
+    "xiaodou" => vec!["text", "image_gen", "video_gen", "attachment"],
     "dot" => vec!["text", "image_gen", "attachment"],
     "external" => vec!["text", "attachment"],
     _ => vec!["text"],
   }
+}
+
+fn supports_video_gen_provider(pid: &str) -> bool {
+  matches!(pid, "muse" | "cue" | "xiaodou")
 }
 
 fn supports_direct_chat_provider(pid: &str) -> bool {
@@ -1103,33 +1192,61 @@ fn resolve_target_account<'a>(
   account_uuid: Option<&str>,
   alias: Option<&str>,
   provider_id: Option<&str>,
+  video_only: bool,
 ) -> Result<&'a AccountRecord, String> {
   if let Some(uid) = account_uuid.map(str::trim).filter(|s| !s.is_empty()) {
-    return accounts
+    let acc = accounts
       .iter()
       .find(|a| a.uuid == uid)
-      .ok_or_else(|| format!("未找到 UUID 为「{uid}」的账号"));
+      .ok_or_else(|| format!("未找到 UUID 为「{uid}」的账号"))?;
+    if video_only && !supports_video_gen_provider(acc.provider_id.as_str()) {
+      return Err(format!(
+        "账号「{}」所属平台「{}」暂不支持视频生成（支持 muse / cue / xiaodou）",
+        acc.alias,
+        acc.provider_id.as_str()
+      ));
+    }
+    return Ok(acc);
   }
   if let Some(name) = alias.map(str::trim).filter(|s| !s.is_empty()) {
     let lower = name.to_lowercase();
-    if let Some(acc) = accounts.iter().find(|a| {
-      a.alias.to_lowercase() == lower
-        && provider_id
-          .map(str::trim)
-          .filter(|p| !p.is_empty())
-          .map(|p| a.provider_id.as_str().eq_ignore_ascii_case(p))
-          .unwrap_or(true)
-    }) {
-      return Ok(acc);
-    }
-    return accounts
+    let found = accounts
       .iter()
-      .find(|a| a.alias.to_lowercase().contains(&lower))
-      .ok_or_else(|| format!("未找到别名匹配「{name}」的账号"));
+      .find(|a| {
+        a.alias.to_lowercase() == lower
+          && provider_id
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .map(|p| a.provider_id.as_str().eq_ignore_ascii_case(p))
+            .unwrap_or(true)
+      })
+      .or_else(|| accounts.iter().find(|a| a.alias.to_lowercase().contains(&lower)))
+      .ok_or_else(|| format!("未找到别名匹配「{name}」的账号"))?;
+    if video_only && !supports_video_gen_provider(found.provider_id.as_str()) {
+      return Err(format!(
+        "账号「{}」所属平台「{}」暂不支持视频生成（支持 muse / cue / xiaodou）",
+        found.alias,
+        found.provider_id.as_str()
+      ));
+    }
+    return Ok(found);
+  }
+  if let Some(pf) = provider_id.map(str::trim).filter(|s| !s.is_empty()) {
+    if video_only && !supports_video_gen_provider(&pf.to_ascii_lowercase()) {
+      return Err(format!(
+        "平台「{pf}」暂不支持视频生成，请选择 muse / cue / xiaodou"
+      ));
+    }
   }
   let mut candidates: Vec<&AccountRecord> = accounts
     .iter()
-    .filter(|a| supports_direct_chat_provider(a.provider_id.as_str()))
+    .filter(|a| {
+      if video_only {
+        supports_video_gen_provider(a.provider_id.as_str())
+      } else {
+        supports_direct_chat_provider(a.provider_id.as_str())
+      }
+    })
     .filter(|a| {
       provider_id
         .map(str::trim)
@@ -1140,7 +1257,11 @@ fn resolve_target_account<'a>(
     .filter(|a| a.auth_state != AuthState::LoggedOut)
     .collect();
   if candidates.is_empty() {
-    return Err("未找到可用的在线账号，请先在叠号中登录账号".to_string());
+    return Err(if video_only {
+      "未找到可用的在线视频账号，请先在叠号中登录 Muse / Cue / 豆包账号".to_string()
+    } else {
+      "未找到可用的在线账号，请先在叠号中登录账号".to_string()
+    });
   }
   candidates.sort_by_key(|a| {
     let online_rank = if a.auth_state == AuthState::Authenticated { 0u8 } else { 1u8 };
@@ -1148,6 +1269,124 @@ fn resolve_target_account<'a>(
     (online_rank, used_pct)
   });
   Ok(candidates[0])
+}
+
+fn parse_generation_options_from_mcp_args(
+  args: &Value,
+  force_video: bool,
+) -> Option<crate::protocol_client::DirectGenerationOptions> {
+  let task_type = if force_video {
+    Some("video".to_string())
+  } else {
+    args
+      .get("task_type")
+      .and_then(|v| v.as_str())
+      .map(str::trim)
+      .filter(|s| !s.is_empty())
+      .map(ToString::to_string)
+  };
+  let video_model = args
+    .get("video_model")
+    .and_then(|v| v.as_str())
+    .map(str::trim)
+    .filter(|s| !s.is_empty())
+    .map(ToString::to_string);
+  let duration_secs = args
+    .get("duration_secs")
+    .and_then(|v| v.as_u64())
+    .map(|n| n.clamp(1, 600) as u32);
+  let aspect_ratio = args
+    .get("aspect_ratio")
+    .and_then(|v| v.as_str())
+    .map(str::trim)
+    .filter(|s| !s.is_empty())
+    .map(ToString::to_string);
+  let watermark_free = args.get("watermark_free").and_then(|v| v.as_bool());
+  if task_type.is_none()
+    && video_model.is_none()
+    && duration_secs.is_none()
+    && aspect_ratio.is_none()
+    && watermark_free.is_none()
+  {
+    return None;
+  }
+  Some(crate::protocol_client::DirectGenerationOptions {
+    task_type,
+    video_model,
+    duration_secs,
+    aspect_ratio,
+    watermark_free,
+  })
+}
+
+fn is_terminal_media_refusal(text: &str) -> bool {
+  let trimmed = text.trim();
+  if trimmed.is_empty() {
+    return false;
+  }
+  [
+    "不可用于创作",
+    "升级正式订阅",
+    "免费体验套餐",
+    "订阅标准套餐专属能力",
+    "今日视频生成免费次数",
+    "次数已用完",
+    "额度已用完",
+    "免费额度已用完",
+    "开通订阅",
+    "畅享更多额度",
+    "视频生成额度已用完",
+    "视频生成失败",
+    "内容未通过",
+    "审核未通过",
+    "回复“我同意”",
+    "回复\"我同意\"",
+    "需要你确认一次",
+    "710022004",
+    "710022002",
+    "风控",
+  ]
+  .iter()
+  .any(|kw| trimmed.contains(kw))
+}
+
+fn collect_direct_turn_messages<'a>(
+  messages: &'a [crate::storage::GroupChatMessage],
+  assistant_msg_id: &str,
+) -> Vec<&'a crate::storage::GroupChatMessage> {
+  let Some(start_idx) = messages.iter().position(|m| m.id == assistant_msg_id) else {
+    return Vec::new();
+  };
+  let mut out = Vec::new();
+  for m in &messages[start_idx..] {
+    if m.role == "user" {
+      break;
+    }
+    out.push(m);
+  }
+  out
+}
+
+fn merge_turn_media_attachments(
+  turn_msgs: &[&crate::storage::GroupChatMessage],
+) -> Vec<crate::storage::GroupMediaAttachment> {
+  let mut out: Vec<crate::storage::GroupMediaAttachment> = Vec::new();
+  for msg in turn_msgs {
+    for item in &msg.media {
+      let existing_pos = out.iter().position(|prev| {
+        (!item.url.is_empty() && prev.url == item.url)
+          || (item.local_path.is_some() && prev.local_path == item.local_path)
+      });
+      if let Some(pos) = existing_pos {
+        if out[pos].local_path.is_none() && item.local_path.is_some() {
+          out[pos] = item.clone();
+        }
+      } else {
+        out.push(item.clone());
+      }
+    }
+  }
+  out
 }
 
 fn load_local_attachments_for_mcp(
@@ -1271,33 +1510,87 @@ async fn snapshot_task_result(
 ) -> Value {
   let snap = mgr.get_snapshot().await;
   if rec.kind == "direct" {
-    let msg_opt = snap
-      .cue_direct_chats
-      .iter()
-      .find(|c| {
-        c.provider_id
-          .as_ref()
-          .map(|p| p.as_str())
-          .unwrap_or("cue")
-          == rec.provider_id
-          && c.account_uuid == rec.account_uuid
+    let chat_opt = snap.cue_direct_chats.iter().find(|c| {
+      c.provider_id
+        .as_ref()
+        .map(|p| p.as_str())
+        .unwrap_or("cue")
+        == rec.provider_id
+        && c.account_uuid == rec.account_uuid
+    });
+    let turn_msgs: Vec<&crate::storage::GroupChatMessage> = chat_opt
+      .map(|c| {
+        let active = collect_direct_turn_messages(&c.messages, &rec.assistant_msg_id);
+        if !active.is_empty() {
+          active
+        } else {
+          c.archived_topics
+            .iter()
+            .find_map(|t| {
+              let found = collect_direct_turn_messages(&t.messages, &rec.assistant_msg_id);
+              if found.is_empty() { None } else { Some(found) }
+            })
+            .unwrap_or_default()
+        }
       })
-      .and_then(|c| c.messages.iter().find(|m| m.id == rec.assistant_msg_id));
-    if let Some(m) = msg_opt {
-      let done = !is_reply_in_flight(m.status);
+      .unwrap_or_default();
+    if !turn_msgs.is_empty() {
+      let any_in_flight = turn_msgs.iter().any(|m| is_reply_in_flight(m.status));
+      let latest = *turn_msgs.last().unwrap();
+      let effective_status = if any_in_flight {
+        turn_msgs
+          .iter()
+          .rev()
+          .find(|m| is_reply_in_flight(m.status))
+          .map(|m| m.status)
+          .unwrap_or(latest.status)
+      } else {
+        latest.status
+      };
+      let done = !any_in_flight;
+      let mut merged_parts: Vec<String> = Vec::new();
+      for m in &turn_msgs {
+        let t = m.content.trim();
+        if !t.is_empty() && !merged_parts.iter().any(|p| p == t) {
+          merged_parts.push(t.to_string());
+        }
+      }
+      let merged_content = merged_parts.join("\n\n");
+      let merged_media = merge_turn_media_attachments(&turn_msgs);
+      let media_json = media_items_to_mcp_json(app, &merged_media);
+      let media_ready = match rec.expected_media_kind.as_deref() {
+        Some(expected) => merged_media.iter().any(|m| m.kind == expected),
+        None => !merged_media.is_empty(),
+      };
+      let waiting_async_media = done
+        && effective_status == GroupReplyStatus::Done
+        && rec.expected_media_kind.is_some()
+        && !media_ready
+        && !is_terminal_media_refusal(&merged_content);
+      let effective_error = if merged_content.is_empty() && merged_media.is_empty() {
+        latest.error.clone()
+      } else if latest.status == GroupReplyStatus::Error {
+        latest.error.clone()
+      } else {
+        None
+      };
       return json!({
         "task_id": rec.task_id,
         "kind": "direct",
         "done": done,
-        "status": status_to_str(m.status),
+        "status": status_to_str(effective_status),
+        "expected_media_kind": rec.expected_media_kind,
+        "media_ready": media_ready,
+        "waiting_async_media": waiting_async_media,
+        "followup_message_count": turn_msgs.len().saturating_sub(1),
         "account": {
           "provider_id": rec.provider_id,
           "account_uuid": rec.account_uuid,
           "alias": rec.account_alias,
         },
-        "content": m.content,
-        "media": media_items_to_mcp_json(app, &m.media),
-        "error": m.error,
+        "content": merged_content,
+        "media": media_json,
+        "error": effective_error,
       });
     }
     return json!({
@@ -1305,6 +1598,10 @@ async fn snapshot_task_result(
       "kind": "direct",
       "done": false,
       "status": "pending",
+      "expected_media_kind": rec.expected_media_kind,
+      "media_ready": false,
+      "waiting_async_media": false,
+      "followup_message_count": 0,
       "account": {
         "provider_id": rec.provider_id,
         "account_uuid": rec.account_uuid,
@@ -1460,13 +1757,19 @@ async fn execute_diehao_mcp_tool_with_exclude(
       }
       Ok(json!({ "count": items.len(), "accounts": items }))
     }
-    "diehao_ask_account" | "diehao_start_task" => {
+    "diehao_ask_account" | "diehao_start_task" | "diehao_generate_video" => {
+      let is_video_tool = tool_name == "diehao_generate_video";
       let prompt = args
         .get("prompt")
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "缺少必填参数 prompt".to_string())?;
+      let gen_options = parse_generation_options_from_mcp_args(args, is_video_tool);
+      let video_only = is_video_tool
+        || gen_options
+          .as_ref()
+          .is_some_and(crate::protocol_client::DirectGenerationOptions::is_video_task);
       let snap_before = mgr.get_snapshot().await;
       let uid_arg = args.get("account_uuid").and_then(|v| v.as_str());
       let alias_arg = args.get("alias").and_then(|v| v.as_str());
@@ -1478,13 +1781,21 @@ async fn execute_diehao_mcp_tool_with_exclude(
         return Err("不能递归调用内置大脑自身".to_string());
       }
       let (pid, target_uuid, target_alias) =
-        if let Some(ext) =
-          resolve_external_target_account(&snap_before.external_agents, uid_arg, alias_arg, pid_arg)
+        if !video_only
+          && resolve_external_target_account(&snap_before.external_agents, uid_arg, alias_arg, pid_arg).is_some()
         {
+          let ext = resolve_external_target_account(
+            &snap_before.external_agents,
+            uid_arg,
+            alias_arg,
+            pid_arg,
+          )
+          .unwrap();
           let ek = ext.account_key();
           (ek.provider_id.as_str().to_string(), ext.id.clone(), ext.name.clone())
         } else {
-          let acc = resolve_target_account(&snap_before.accounts, uid_arg, alias_arg, pid_arg)?;
+          let acc =
+            resolve_target_account(&snap_before.accounts, uid_arg, alias_arg, pid_arg, video_only)?;
           let ak = crate::storage::AccountKey {
             provider_id: acc.provider_id.clone(),
             uuid: acc.uuid.clone(),
@@ -1498,7 +1809,10 @@ async fn execute_diehao_mcp_tool_with_exclude(
         return Err("不能递归调用当前正在执行内置大脑的账号".to_string());
       }
       let attachments = load_local_attachments_for_mcp(args)?;
-      let include_history = args.get("include_history").and_then(|v| v.as_bool());
+      let include_history = args
+        .get("include_history")
+        .and_then(|v| v.as_bool())
+        .or(if is_video_tool { Some(false) } else { None });
       let prev_ids: std::collections::HashSet<String> = snap_before
         .cue_direct_chats
         .iter()
@@ -1512,26 +1826,38 @@ async fn execute_diehao_mcp_tool_with_exclude(
         })
         .map(|c| c.messages.iter().map(|m| m.id.clone()).collect())
         .unwrap_or_default();
-      let snap_after = Box::pin(mgr.send_direct_message_with_options(
+      let expected_media_kind = gen_options
+        .as_ref()
+        .and_then(crate::protocol_client::DirectGenerationOptions::expected_media_kind)
+        .map(ToString::to_string);
+      let snap_after = Box::pin(mgr.send_direct_message_with_generation_options(
         app,
         &pid,
         &target_uuid,
         prompt,
         attachments,
         include_history,
+        gen_options,
       ))
       .await?;
-      let assistant_msg_id = snap_after
-        .cue_direct_chats
-        .iter()
-        .find(|c| {
-          c.provider_id
-            .as_ref()
-            .map(|p| p.as_str())
-            .unwrap_or("cue")
-            == pid
-            && c.account_uuid == target_uuid
+      let chat_after = snap_after.cue_direct_chats.iter().find(|c| {
+        c.provider_id
+          .as_ref()
+          .map(|p| p.as_str())
+          .unwrap_or("cue")
+          == pid
+          && c.account_uuid == target_uuid
+      });
+      let user_msg_id = chat_after
+        .and_then(|c| {
+          c.messages
+            .iter()
+            .rev()
+            .find(|m| m.role == "user" && !prev_ids.contains(&m.id))
+            .map(|m| m.id.clone())
         })
+        .unwrap_or_default();
+      let assistant_msg_id = chat_after
         .and_then(|c| {
           c.messages
             .iter()
@@ -1549,36 +1875,77 @@ async fn execute_diehao_mcp_tool_with_exclude(
         account_uuid: target_uuid,
         account_alias: target_alias,
         group_id: String::new(),
-        user_msg_id: String::new(),
+        user_msg_id,
         assistant_msg_id,
+        expected_media_kind: expected_media_kind.clone(),
+        prompt_hint: prompt.to_string(),
         created_at_ms: now_epoch_ms(),
       };
       store_mcp_task(tasks, rec.clone()).await;
 
-      if tool_name == "diehao_start_task" {
+      let requested_wait_secs = args.get("wait_timeout_secs").and_then(|v| v.as_u64());
+      let is_async_return = tool_name == "diehao_start_task"
+        || (is_video_tool && requested_wait_secs.unwrap_or(0) == 0);
+      if is_async_return {
         return Ok(json!({
           "task_id": task_id,
           "status": "submitted",
+          "expected_media_kind": rec.expected_media_kind,
           "account": {
             "provider_id": rec.provider_id,
             "account_uuid": rec.account_uuid,
             "alias": rec.account_alias,
-          }
+          },
+          "next_step": "请调用 diehao_get_task(task_id, sync_remote=true) 或 diehao_sync_task 轮询进度并获取落盘后的本地文件绝对路径。"
         }));
       }
 
-      let wait_secs = args
-        .get("wait_timeout_secs")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(90)
-        .clamp(5, 600);
+      let wait_secs = requested_wait_secs.unwrap_or(90).clamp(5, 600);
+      let wait_for_media = args
+        .get("wait_for_media")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(is_video_tool || expected_media_kind.is_some());
       let deadline = tokio::time::Instant::now() + Duration::from_secs(wait_secs);
+      let mut last_remote_sync = tokio::time::Instant::now()
+        .checked_sub(Duration::from_secs(10))
+        .unwrap_or_else(tokio::time::Instant::now);
       loop {
         let cur = snapshot_task_result(app, mgr, &rec).await;
-        if cur.get("done").and_then(|v| v.as_bool()).unwrap_or(false)
-          || tokio::time::Instant::now() >= deadline
-        {
+        let done = cur.get("done").and_then(|v| v.as_bool()).unwrap_or(false);
+        let media_ready = cur.get("media_ready").and_then(|v| v.as_bool()).unwrap_or(false);
+        let waiting_async_media = cur
+          .get("waiting_async_media")
+          .and_then(|v| v.as_bool())
+          .unwrap_or(false);
+        let status_str = cur.get("status").and_then(|v| v.as_str()).unwrap_or("");
+        let is_error_state = matches!(status_str, "error" | "needs_auth" | "waiting_approval");
+        let ready_to_return = if !done {
+          false
+        } else if !wait_for_media || media_ready || is_error_state || !waiting_async_media {
+          true
+        } else {
+          false
+        };
+        if ready_to_return || tokio::time::Instant::now() >= deadline {
           return Ok(cur);
+        }
+        if done
+          && wait_for_media
+          && waiting_async_media
+          && last_remote_sync.elapsed() >= Duration::from_secs(6)
+        {
+          last_remote_sync = tokio::time::Instant::now();
+          if let Some(parsed_pid) = crate::providers::ProviderId::parse(&rec.provider_id) {
+            let _ = mgr
+              .sync_direct_task_from_remote(
+                app,
+                &parsed_pid,
+                &rec.account_uuid,
+                &rec.assistant_msg_id,
+                Some(&rec.prompt_hint),
+              )
+              .await;
+          }
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
       }
@@ -1600,16 +1967,18 @@ async fn execute_diehao_mcp_tool_with_exclude(
         .get(task_id)
         .cloned()
         .ok_or_else(|| format!("未找到任务「{task_id}」"))?;
-      if sync_remote && rec.kind == "direct" && rec.provider_id == "muse" {
-        let _ = mgr
-          .sync_muse_direct_task_from_remote(
-            app,
-            &crate::providers::ProviderId::muse(),
-            &rec.account_uuid,
-            &rec.assistant_msg_id,
-            None,
-          )
-          .await;
+      if sync_remote && rec.kind == "direct" && supports_video_gen_provider(&rec.provider_id) {
+        if let Some(parsed_pid) = crate::providers::ProviderId::parse(&rec.provider_id) {
+          let _ = mgr
+            .sync_direct_task_from_remote(
+              app,
+              &parsed_pid,
+              &rec.account_uuid,
+              &rec.assistant_msg_id,
+              Some(&rec.prompt_hint),
+            )
+            .await;
+        }
       }
       Ok(snapshot_task_result(app, mgr, &rec).await)
     }
@@ -1626,16 +1995,20 @@ async fn execute_diehao_mcp_tool_with_exclude(
         .get(task_id)
         .cloned()
         .ok_or_else(|| format!("未找到任务「{task_id}」"))?;
-      let synced = if rec.kind == "direct" && rec.provider_id == "muse" {
-        mgr
-          .sync_muse_direct_task_from_remote(
-            app,
-            &crate::providers::ProviderId::muse(),
-            &rec.account_uuid,
-            &rec.assistant_msg_id,
-            None,
-          )
-          .await?
+      let synced = if rec.kind == "direct" && supports_video_gen_provider(&rec.provider_id) {
+        if let Some(parsed_pid) = crate::providers::ProviderId::parse(&rec.provider_id) {
+          mgr
+            .sync_direct_task_from_remote(
+              app,
+              &parsed_pid,
+              &rec.account_uuid,
+              &rec.assistant_msg_id,
+              Some(&rec.prompt_hint),
+            )
+            .await?
+        } else {
+          false
+        }
       } else {
         false
       };
@@ -1747,6 +2120,8 @@ async fn execute_diehao_mcp_tool_with_exclude(
         group_id: group_id.clone(),
         user_msg_id,
         assistant_msg_id: String::new(),
+        expected_media_kind: None,
+        prompt_hint: content.to_string(),
         created_at_ms: now_epoch_ms(),
       };
       store_mcp_task(tasks, rec.clone()).await;
@@ -1919,6 +2294,7 @@ pub fn is_brain_orchestration_tool(name: &str) -> bool {
     "diehao_list_accounts"
       | "diehao_ask_account"
       | "diehao_start_task"
+      | "diehao_generate_video"
       | "diehao_get_task"
       | "diehao_sync_task"
       | "diehao_list_groups"
@@ -1990,6 +2366,10 @@ pub fn summarize_brain_orchestration_tool(name: &str, args: &Value) -> String {
     "diehao_start_task" => {
       let p = args.get("prompt").and_then(|v| v.as_str()).unwrap_or("");
       format!("异步派发给「{}」：{}", target_hint(), clip(p, 40))
+    }
+    "diehao_generate_video" => {
+      let p = args.get("prompt").and_then(|v| v.as_str()).unwrap_or("");
+      format!("生成视频（{}）：{}", target_hint(), clip(p, 40))
     }
     "diehao_get_task" => {
       let tid = args.get("task_id").and_then(|v| v.as_str()).unwrap_or("");
@@ -2605,11 +2985,12 @@ mod tests {
   #[test]
   fn diehao_mcp_tools_list_and_account_sanitization() {
     let tools = diehao_tools_to_mcp_list();
-    assert_eq!(tools.len(), 13);
+    assert_eq!(tools.len(), 14);
     for expected in [
       "diehao_list_accounts",
       "diehao_ask_account",
       "diehao_start_task",
+      "diehao_generate_video",
       "diehao_get_task",
       "diehao_sync_task",
       "diehao_list_groups",
@@ -2623,6 +3004,9 @@ mod tests {
     ] {
       assert!(tools.iter().any(|t| t["name"] == expected), "missing {expected}");
     }
+    assert!(account_capabilities_for_provider("cue").contains(&"video_gen"));
+    assert!(account_capabilities_for_provider("xiaodou").contains(&"video_gen"));
+    assert!(account_capabilities_for_provider("muse").contains(&"video_gen"));
     let acc = AccountRecord {
       provider_id: crate::providers::ProviderId::muse(),
       uuid: "u-123".to_string(),
@@ -2737,11 +3121,12 @@ done
       .iter()
       .filter_map(|v| v["function"]["name"].as_str())
       .collect();
-    assert_eq!(names.len(), 7);
+    assert_eq!(names.len(), 8);
     for expected in [
       "diehao_list_accounts",
       "diehao_ask_account",
       "diehao_start_task",
+      "diehao_generate_video",
       "diehao_get_task",
       "diehao_sync_task",
       "diehao_list_groups",
@@ -2759,7 +3144,58 @@ done
         .find(|v| v["function"]["name"] == name)
         .unwrap();
       assert!(schema["function"]["parameters"]["properties"]["include_history"].is_object());
+      assert!(schema["function"]["parameters"]["properties"]["task_type"].is_object());
     }
+  }
+
+  #[test]
+  fn direct_turn_aggregation_merges_cue_followup_video_bubble() {
+    let mk_msg = |id: &str, role: &str, content: &str, media: Vec<crate::storage::GroupMediaAttachment>| {
+      crate::storage::GroupChatMessage {
+        id: id.to_string(),
+        role: role.to_string(),
+        sender: None,
+        sender_name: String::new(),
+        content: content.to_string(),
+        created_at_ms: 0,
+        status: GroupReplyStatus::Done,
+        targets: Vec::new(),
+        error: None,
+        stage_label: None,
+        hop_depth: 0,
+        auto_routed_channel: None,
+        media,
+        pending_approval: None,
+        remote_id: None,
+        note_actions: Vec::new(),
+        reply_to_id: None,
+        task: None,
+      }
+    };
+    let vid = crate::storage::GroupMediaAttachment {
+      kind: "video".to_string(),
+      url: "https://private-us-east-1.manuscdn.com/orange_cat.mp4".to_string(),
+      mime_type: Some("video/mp4".to_string()),
+      name: Some("orange_cat.mp4".to_string()),
+      local_path: Some("cached123.mp4".to_string()),
+      text_preview: None,
+      size_bytes: Some(2048),
+      sync_blob_sha256: None,
+    };
+    let msgs = vec![
+      mk_msg("u1", "user", "生成橘猫视频", vec![]),
+      mk_msg("a1", "assistant", "好，我看看。", vec![]),
+      mk_msg("cue-a2", "assistant", "做好了：5 秒橘猫视频。", vec![vid.clone()]),
+      mk_msg("u2", "user", "下一轮问题", vec![]),
+      mk_msg("a3", "assistant", "下一轮回复", vec![]),
+    ];
+    let turn = collect_direct_turn_messages(&msgs, "a1");
+    assert_eq!(turn.len(), 2);
+    assert_eq!(turn[0].id, "a1");
+    assert_eq!(turn[1].id, "cue-a2");
+    let merged = merge_turn_media_attachments(&turn);
+    assert_eq!(merged.len(), 1);
+    assert_eq!(merged[0].local_path.as_deref(), Some("cached123.mp4"));
   }
 
   #[test]

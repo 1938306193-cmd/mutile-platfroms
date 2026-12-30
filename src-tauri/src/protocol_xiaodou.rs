@@ -1,13 +1,13 @@
 use crate::platform::{new_reqwest_client_builder, ImportedCookieSpec};
 use crate::protocol_client::{
-  build_protocol_http_client, classify_media_kind, extract_markdown_media, ProtocolOutcome,
-  ProtocolReply, CHROME_UA,
+  build_protocol_http_client, classify_media_kind, extract_markdown_media,
+  DirectGenerationOptions, ProtocolOutcome, ProtocolReply, CHROME_UA,
 };
 use crate::storage::{GroupMediaAttachment, QuotaDetail};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT, CONTENT_TYPE, COOKIE, SET_COOKIE, USER_AGENT};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
@@ -19,6 +19,12 @@ const XIAODOU_UA: &str = "com.larus.doubaom/16000040 (Linux; U; Android 14; zh_C
 const XIAODOU_API_ORIGIN: &str = "https://api-normal.doubao.com";
 const XIAODOU_WEB_ORIGIN: &str = "https://www.doubao.com";
 const XIAODOU_ACCOUNTS_ORIGIN: &str = "https://accounts.doubao.com";
+const DOUBAO_WEB_AID: &str = "497858";
+const DOUBAO_WEB_SAMANTHA_AID: &str = "582478";
+const DOUBAO_WEB_BOT_ID: &str = "7338286299411103781";
+const DOUBAO_WEB_PC_VERSION: &str = "3.42.3";
+const DOUBAO_WEB_CHROMIUM_VERSION: &str = "135.0.7049.95";
+const DOUBAO_WEB_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36";
 const XIAODOU_PASSPORT_APP_KEY: &str = "2094abfcccefaeaffd24c622475fba10";
 const XIAODOU_RESOURCE_TENANT_ID: &str = "4";
 const XIAODOU_AWS_REGION: &str = "cn-north-1";
@@ -1863,7 +1869,11 @@ fn extract_text_from_blocks(blocks: &[Value]) -> String {
       }
     }
     if btype == 10000 {
-      if let Some(txt) = b.get("text").and_then(|v| v.as_str()) {
+      if let Some(txt) = content
+        .get("text")
+        .or_else(|| b.get("text"))
+        .and_then(|v| v.as_str())
+      {
         if !txt.is_empty() {
           parts.push(txt.to_string());
           continue;
@@ -2550,13 +2560,42 @@ impl XiaodouSseAccumulator {
     let user_type = val
       .get("message")
       .and_then(|m| m.get("user_type"))
+      .or_else(|| val.get("meta").and_then(|m| m.get("user_type")))
+      .or_else(|| val.get("content").and_then(|c| c.get("user_type")))
       .or_else(|| val.get("user_type"))
       .and_then(|v| v.as_i64());
     if user_type == Some(1) {
       return false;
     }
+    if self.conversation_id.is_none() {
+      if let Some(cid) = val
+        .get("meta")
+        .and_then(|m| m.get("conversation_id"))
+        .or_else(|| val.get("conversation_id"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "0")
+      {
+        self.conversation_id = Some(cid.to_string());
+      }
+    }
 
     let before = self.combined_text();
+
+    if trimmed_ev == "CHUNK_DELTA" {
+      if let Some(delta_txt) = val
+        .get("text")
+        .or_else(|| val.get("delta"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+      {
+        let fallback_id = self.resolve_fallback_block_id(
+          val.get("block_id").and_then(|v| v.as_str()).unwrap_or(""),
+        );
+        self.upsert_block_text(&fallback_id, delta_txt, false, false);
+        return self.combined_text() != before;
+      }
+    }
 
     if trimmed_ev == "FULL_MSG_NOTIFY" {
       let msg_obj = val.get("message").unwrap_or(&val);
@@ -2605,6 +2644,7 @@ impl XiaodouSseAccumulator {
         if let Some(txt) = pv
           .get("text_block")
           .and_then(|t| t.get("text"))
+          .or_else(|| pv.get("text"))
           .and_then(|v| v.as_str())
         {
           self.upsert_block_text(&top_block_id, txt, overwrite, allow_prefix_replace);
@@ -2659,8 +2699,42 @@ impl XiaodouSseAccumulator {
         }
       }
 
+      if let Some(content_obj) = val.get("content") {
+        if let Some(blocks) = content_obj.get("content_block").and_then(|v| v.as_array()) {
+          self.apply_content_blocks(blocks, false, true);
+        } else if let Some(tb_txt) = content_obj
+          .get("text_block")
+          .and_then(|tb| tb.get("text"))
+          .or_else(|| content_obj.get("text"))
+          .and_then(|v| v.as_str())
+          .filter(|s| !s.is_empty())
+        {
+          let fallback_id = self.resolve_fallback_block_id("");
+          self.upsert_block_text(&fallback_id, tb_txt, false, true);
+        } else if let Some(s) = content_obj.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+          if let Ok(inner) = serde_json::from_str::<Value>(s) {
+            if let Some(blocks) = inner.get("content_block").and_then(|v| v.as_array()) {
+              self.apply_content_blocks(blocks, false, true);
+            } else if let Some(t) = inner.get("text").and_then(|v| v.as_str()).filter(|t| !t.is_empty()) {
+              let fallback_id = self.resolve_fallback_block_id("");
+              self.upsert_block_text(&fallback_id, t, false, true);
+            }
+          }
+        }
+      }
+
       if let Some(blocks) = val.get("content_block").and_then(|v| v.as_array()) {
         self.apply_content_blocks(blocks, false, false);
+      } else if let Some(txt) = val
+        .get("text")
+        .or_else(|| val.get("delta"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+      {
+        let fallback_id = self.resolve_fallback_block_id(
+          val.get("block_id").and_then(|v| v.as_str()).unwrap_or(""),
+        );
+        self.upsert_block_text(&fallback_id, txt, false, false);
       }
     }
 
@@ -2741,6 +2815,18 @@ pub async fn fetch_latest_reply_for_thread(
     Ok(c) => c,
     Err(e) => return ProtocolOutcome::FallbackWebView(e),
   };
+  let target_cid = thread_url.and_then(parse_xiaodou_conv_id_from_thread_url);
+  if let Some(ref cid) = target_cid {
+    match fetch_doubao_web_latest_messagelist(&client, cookie_header, cid, true).await {
+      ProtocolOutcome::Ok(web_reply) => {
+        if !web_reply.media.is_empty() || !web_reply.text.trim().is_empty() {
+          return ProtocolOutcome::Ok(web_reply);
+        }
+      }
+      ProtocolOutcome::NeedsAuth(msg) => return ProtocolOutcome::NeedsAuth(msg),
+      _ => {}
+    }
+  }
   let snap = match pull_recent_conv(&client, proxy_url, cookie_header, 16).await {
     ProtocolOutcome::Ok(s) => s,
     ProtocolOutcome::NeedsAuth(msg) => return ProtocolOutcome::NeedsAuth(msg),
@@ -2749,7 +2835,6 @@ pub async fn fetch_latest_reply_for_thread(
       return ProtocolOutcome::FallbackWebView("意外的审批状态".to_string());
     }
   };
-  let target_cid = thread_url.and_then(parse_xiaodou_conv_id_from_thread_url);
   let candidates: Vec<&Value> = snap
     .messages
     .iter()
@@ -2931,7 +3016,105 @@ pub async fn send_and_stream_reply_in_channel(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub async fn send_and_stream_reply_with_options(
+  proxy_url: Option<&url::Url>,
+  cookie_header: &str,
+  prompt: &str,
+  attachments: &[crate::protocol_client::DirectUploadAttachment],
+  clear_context: bool,
+  bound_thread_url: Option<&str>,
+  create_dedicated_channel: bool,
+  gen_options: Option<&DirectGenerationOptions>,
+  progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+  checkpoint: Option<crate::protocol_client::SubmissionCheckpoint<'_, bool>>,
+) -> ProtocolOutcome<ProtocolReply> {
+  if extract_xiaodou_session(cookie_header).is_none() {
+    return ProtocolOutcome::NeedsAuth("缺少小豆（豆包）登录 Cookie".to_string());
+  }
+  if let Some(opts) = gen_options {
+    if opts.is_video_task() {
+      return send_doubao_web_video(
+        proxy_url,
+        cookie_header,
+        prompt,
+        attachments,
+        opts,
+        progress_tx,
+        checkpoint,
+      )
+      .await;
+    }
+  }
+  let android_res = send_and_stream_reply_android_only(
+    proxy_url,
+    cookie_header,
+    prompt,
+    attachments,
+    clear_context,
+    bound_thread_url,
+    create_dedicated_channel,
+    progress_tx.clone(),
+    checkpoint,
+  )
+  .await;
+  match android_res {
+    ProtocolOutcome::FallbackWebView(ref err) if is_xiaodou_ineligible_error(err) => {
+      send_doubao_web_chat(
+        proxy_url,
+        cookie_header,
+        prompt,
+        attachments,
+        if clear_context || create_dedicated_channel {
+          None
+        } else {
+          bound_thread_url
+        },
+        gen_options,
+        progress_tx,
+      )
+      .await
+    }
+    other => other,
+  }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub async fn send_and_stream_reply_with_attachments_in_channel(
+  proxy_url: Option<&url::Url>,
+  cookie_header: &str,
+  prompt: &str,
+  attachments: &[crate::protocol_client::DirectUploadAttachment],
+  clear_context: bool,
+  bound_thread_url: Option<&str>,
+  create_dedicated_channel: bool,
+  progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+  checkpoint: Option<crate::protocol_client::SubmissionCheckpoint<'_, bool>>,
+) -> ProtocolOutcome<ProtocolReply> {
+  send_and_stream_reply_with_options(
+    proxy_url,
+    cookie_header,
+    prompt,
+    attachments,
+    clear_context,
+    bound_thread_url,
+    create_dedicated_channel,
+    None,
+    progress_tx,
+    checkpoint,
+  )
+  .await
+}
+
+fn is_xiaodou_ineligible_error(err: &str) -> bool {
+  let low = err.to_ascii_lowercase();
+  low.contains("ineligible user")
+    || low.contains("ineligible")
+    || low.contains("not eligible")
+    || err.contains("内测")
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_and_stream_reply_android_only(
   proxy_url: Option<&url::Url>,
   cookie_header: &str,
   prompt: &str,
@@ -3329,6 +3512,1626 @@ pub async fn send_and_stream_reply_with_attachments_in_channel(
     text: final_text,
     media: collected_media,
     thread_url,
+  })
+}
+
+fn extract_cookie_by_name(cookie_header: &str, target: &str) -> Option<String> {
+  for part in cookie_header.split(';') {
+    let trimmed = part.trim();
+    let Some((k, v)) = trimmed.split_once('=') else {
+      continue;
+    };
+    if k.trim().eq_ignore_ascii_case(target) {
+      let val = v.trim().trim_matches('"');
+      if !val.is_empty() {
+        return Some(val.to_string());
+      }
+    }
+  }
+  None
+}
+
+fn derive_doubao_web_fingerprint(cookie_header: &str) -> (String, String, String) {
+  let seed = extract_xiaodou_session(cookie_header).unwrap_or_else(|| "default".to_string());
+  let mut h = Sha256::new();
+  h.update(b"diehao-doubao-web-fp-v1:");
+  h.update(seed.as_bytes());
+  let digest = h.finalize();
+  let n1 = u64::from_be_bytes([
+    digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
+  ]);
+  let n2 = u64::from_be_bytes([
+    digest[8], digest[9], digest[10], digest[11], digest[12], digest[13], digest[14], digest[15],
+  ]);
+  let device_id = format!("7{:018}", n1 % 1_000_000_000_000_000_000u64);
+  let web_id = format!("7{:018}", n2 % 1_000_000_000_000_000_000u64);
+  let fp = format!("verify_{}", bytes_to_hex_lower(&digest[16..24]));
+  (device_id, web_id, fp)
+}
+
+fn build_doubao_web_query(
+  cookie_header: &str,
+  aid: &str,
+  extra: &[(&str, &str)],
+) -> String {
+  let (device_id, web_id, fp) = derive_doubao_web_fingerprint(cookie_header);
+  let mut params = BTreeMap::new();
+  params.insert("aid".to_string(), aid.to_string());
+  params.insert("real_aid".to_string(), aid.to_string());
+  params.insert("device_id".to_string(), device_id.clone());
+  params.insert("tea_uuid".to_string(), device_id);
+  params.insert("web_id".to_string(), web_id);
+  params.insert("device_platform".to_string(), "web".to_string());
+  params.insert("doubao_device_platform".to_string(), "web".to_string());
+  params.insert("doubao_pc_version".to_string(), DOUBAO_WEB_PC_VERSION.to_string());
+  params.insert("pc_version".to_string(), DOUBAO_WEB_PC_VERSION.to_string());
+  params.insert("language".to_string(), "zh".to_string());
+  params.insert("region".to_string(), "CN".to_string());
+  params.insert("sys_region".to_string(), "CN".to_string());
+  params.insert("pkg_type".to_string(), "release_version".to_string());
+  params.insert("version_code".to_string(), "20800".to_string());
+  params.insert("chromium_version".to_string(), DOUBAO_WEB_CHROMIUM_VERSION.to_string());
+  params.insert("client_platform".to_string(), "pc_client".to_string());
+  params.insert("runtime".to_string(), "web".to_string());
+  params.insert("runtime_version".to_string(), "3.5.4".to_string());
+  params.insert("samantha_web".to_string(), "1".to_string());
+  params.insert("use-olympus-account".to_string(), "1".to_string());
+  params.insert("web_platform".to_string(), "browser".to_string());
+  params.insert("fp".to_string(), fp);
+  params.insert("web_tab_id".to_string(), Uuid::new_v4().to_string());
+  for (k, v) in extra {
+    if !v.is_empty() {
+      params.insert((*k).to_string(), (*v).to_string());
+    }
+  }
+  build_query_string(&params)
+}
+
+fn doubao_web_headers(cookie_header: &str, accept: &str, referer: &str) -> HeaderMap {
+  let mut h = HeaderMap::new();
+  if let Ok(v) = HeaderValue::from_str(cookie_header) {
+    h.insert(COOKIE, v);
+  }
+  h.insert(
+    HeaderName::from_static("origin"),
+    HeaderValue::from_static(XIAODOU_WEB_ORIGIN),
+  );
+  if let Ok(v) = HeaderValue::from_str(referer) {
+    h.insert(HeaderName::from_static("referer"), v);
+  }
+  if let Ok(v) = HeaderValue::from_str(accept) {
+    h.insert(ACCEPT, v);
+  }
+  h.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+  h.insert(
+    HeaderName::from_static("agw-js-conv"),
+    HeaderValue::from_static("str"),
+  );
+  h.insert(USER_AGENT, HeaderValue::from_static(DOUBAO_WEB_UA));
+  if let Some(csrf) = extract_cookie_by_name(cookie_header, "passport_csrf_token")
+    .or_else(|| extract_cookie_by_name(cookie_header, "passport_csrf_token_default"))
+  {
+    if let Ok(v) = HeaderValue::from_str(&csrf) {
+      h.insert(HeaderName::from_static("x-tt-passport-csrf-token"), v);
+    }
+  }
+  h
+}
+
+pub(crate) fn normalize_doubao_video_model(raw: Option<&str>) -> (&'static str, &'static str) {
+  let clean = raw
+    .map(|s| s.trim().to_ascii_lowercase().replace([' ', '-'], "_"))
+    .unwrap_or_default();
+  match clean.as_str() {
+    "seedance_v2.5" | "seedance_2.5" | "2.5" | "v2.5" => ("seedance_v2.5", "Seedance 2.5"),
+    "seedance_v2.0_std" | "seedance_2.0_std" | "seedance_2.0" | "2.0" | "std" => {
+      ("seedance_v2.0_std", "Seedance 2.0")
+    }
+    "seedance_v2.0" | "seedance_v2.0_fast" | "seedance_2.0_fast" | "fast" | "2.0_fast" => {
+      ("seedance_v2.0", "Seedance 2.0 Fast")
+    }
+    _ => ("seedance_v2.0_mini", "Seedance 2.0 Mini"),
+  }
+}
+
+fn append_doubao_ratio_hint(prompt: &str, ratio: Option<&str>) -> String {
+  let trimmed = prompt.trim();
+  let Some(r) = ratio.map(str::trim).filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto")) else {
+    return trimmed.to_string();
+  };
+  if trimmed.contains(r) {
+    return trimmed.to_string();
+  }
+  let hint = match r {
+    "16:9" => "横屏 16:9",
+    "9:16" => "竖屏 9:16",
+    "1:1" => "1:1 正方形",
+    "3:4" => "竖屏 3:4",
+    "4:3" => "横屏 4:3",
+    "21:9" => "超宽屏 21:9",
+    other => other,
+  };
+  format!("{trimmed}，{hint}")
+}
+
+fn build_doubao_web_ability_payload(
+  message_text: &str,
+  conversation_id: &str,
+  local_conversation_id: &str,
+  chat_ability: Value,
+  extra_content_blocks: Vec<Value>,
+) -> Value {
+  let now_ms = SystemTime::now()
+    .duration_since(UNIX_EPOCH)
+    .map(|d| d.as_millis() as i64)
+    .unwrap_or(0);
+  let now_secs = now_ms / 1000;
+  let local_conv = if local_conversation_id.trim().is_empty() {
+    format!("local_{now_ms}")
+  } else {
+    local_conversation_id.trim().to_string()
+  };
+  let mut content_blocks = extra_content_blocks;
+  content_blocks.push(json!({
+    "block_type": 10000,
+    "content": {
+      "text_block": {
+        "text": message_text,
+        "icon_url": "",
+        "icon_url_dark": "",
+        "summary": ""
+      },
+      "pc_event_block": ""
+    },
+    "block_id": Uuid::new_v4().to_string(),
+    "parent_id": "",
+    "meta_info": [],
+    "append_fields": []
+  }));
+  json!({
+    "client_meta": {
+      "local_conversation_id": local_conv,
+      "conversation_id": conversation_id,
+      "bot_id": DOUBAO_WEB_BOT_ID,
+      "last_section_id": "",
+      "last_message_index": Value::Null,
+      "local_permissions": [
+        { "permission_name": "ACCESS_COARSE_LOCATION", "status": 3 },
+        { "permission_name": "ACCESS_FINE_LOCATION", "status": 3 },
+        { "permission_name": "ACCESS_BACKGROUND_LOCATION", "status": 3 }
+      ]
+    },
+    "messages": [{
+      "local_message_id": Uuid::new_v4().to_string(),
+      "content_block": content_blocks,
+      "message_status": 0
+    }],
+    "option": {
+      "send_message_scene": "",
+      "create_time_ms": now_ms,
+      "collect_id": "",
+      "is_audio": false,
+      "answer_with_suggest": false,
+      "tts_switch": false,
+      "need_deep_think": 0,
+      "click_clear_context": false,
+      "from_suggest": false,
+      "is_regen": false,
+      "is_replace": false,
+      "disable_sse_cache": false,
+      "select_text_action": "",
+      "resend_for_regen": false,
+      "scene_type": 0,
+      "unique_key": Uuid::new_v4().to_string(),
+      "start_seq": 0,
+      "need_create_conversation": conversation_id.trim().is_empty(),
+      "conversation_init_option": { "first_req_myspace_rag": true },
+      "is_old_user": true,
+      "general_task_param": { "server_do_compare": true },
+      "recovery_option": {
+        "is_recovery": false,
+        "req_create_time_sec": now_secs,
+        "append_sse_event_scene": 0
+      },
+      "message_storage_type": 0,
+      "related_deleted_message_ids": {},
+      "connector_info_list": [],
+      "model_config": { "model_item_key": "", "model_extra_params": {} },
+      "aggregate_params": {
+        "mention_skill_list": "[]",
+        "mention_plugin_list": "[]",
+        "mention_ext": "[{}]",
+        "conversation_mode": "1",
+        "mode_id": "",
+        "model_item_key": "",
+        "agent_mode": "",
+        "reasoning_effort": "",
+        "provider_id": ""
+      },
+      "conversation_mode": 1
+    },
+    "chat_ability": chat_ability,
+    "user_context": [],
+    "ext": {
+      "answer_with_suggest": "0",
+      "sub_conv_firstmet_type": "1",
+      "general_task_param": "{\"server_do_compare\":true}",
+      "collection_id": "",
+      "is_finish": "1",
+      "conversation_init_option": "{\"need_ack_conversation\":true}",
+      "commerce_credit_config_enable": "0"
+    }
+  })
+}
+
+#[derive(Debug, Default)]
+struct DoubaoWebAbilityAck {
+  conversation_id: String,
+  local_conversation_id: String,
+  agent_text: String,
+  media: Vec<GroupMediaAttachment>,
+  rate_limited: bool,
+  needs_auth: bool,
+  paywall: bool,
+  error_msg: Option<String>,
+}
+
+fn is_doubao_paywall_text(text: &str) -> bool {
+  text.contains("不可用于创作")
+    || text.contains("升级正式订阅")
+    || text.contains("免费体验套餐")
+    || text.contains("订阅标准套餐专属能力")
+    || text.contains("今日视频生成免费次数")
+    || text.contains("次数已用完")
+    || text.contains("额度已用完")
+    || text.contains("免费额度已用完")
+    || text.contains("开通订阅")
+    || text.contains("畅享更多额度")
+    || text.contains("视频生成额度已用完")
+}
+
+fn is_doubao_video_confirm_card(agent_text: &str) -> bool {
+  if agent_text.trim().is_empty() {
+    return false;
+  }
+  agent_text.contains("确认")
+    && (agent_text.contains("参数")
+      || agent_text.contains("确认后")
+      || agent_text.contains("开始生成"))
+}
+
+fn parse_doubao_web_ability_sse(raw: &str) -> DoubaoWebAbilityAck {
+  let mut out = DoubaoWebAbilityAck::default();
+  if raw.contains("710022004") || raw.contains("710022002") {
+    out.rate_limited = true;
+  }
+  if raw.contains("710012001") || raw.contains("710012002") {
+    out.needs_auth = true;
+  }
+  let mut texts: Vec<String> = Vec::new();
+  let mut acc = XiaodouSseAccumulator::new();
+  let mut cur_event = String::new();
+  let mut cur_data_lines: Vec<String> = Vec::new();
+
+  let flush_block = |ev_name: &str,
+                     data_lines: &[String],
+                     out: &mut DoubaoWebAbilityAck,
+                     texts: &mut Vec<String>,
+                     acc: &mut XiaodouSseAccumulator| {
+    if ev_name.is_empty() && data_lines.is_empty() {
+      return;
+    }
+    let data_str = data_lines.join("\n");
+    acc.push_event(ev_name, &data_str);
+    let trimmed = data_str.trim();
+    if trimmed.is_empty() {
+      return;
+    }
+    let Ok(d) = serde_json::from_str::<Value>(trimmed) else {
+      return;
+    };
+    if ev_name == "SSE_ACK" {
+      if let Some(meta) = d.get("ack_client_meta").and_then(|v| v.as_object()) {
+        if let Some(cid) = meta
+          .get("conversation_id")
+          .and_then(|v| v.as_str())
+          .map(str::trim)
+          .filter(|s| s.len() >= 15 && s.chars().all(|c| c.is_ascii_digit()))
+        {
+          out.conversation_id = cid.to_string();
+        }
+        if let Some(lid) = meta
+          .get("local_conversation_id")
+          .and_then(|v| v.as_str())
+          .map(str::trim)
+          .filter(|s| !s.is_empty())
+        {
+          out.local_conversation_id = lid.to_string();
+        }
+      }
+      return;
+    }
+    if ev_name == "STREAM_ERROR" || ev_name == "gateway-error" {
+      let code = d
+        .get("error_code")
+        .or_else(|| d.get("code"))
+        .and_then(|v| v.as_i64());
+      if matches!(code, Some(710012001 | 710012002)) {
+        out.needs_auth = true;
+      }
+      if matches!(code, Some(710022004 | 710022002)) {
+        out.rate_limited = true;
+      }
+      let msg = d
+        .get("error_msg")
+        .or_else(|| d.get("message"))
+        .or_else(|| d.get("error_message"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("豆包网页接口返回错误");
+      out.error_msg = Some(msg.to_string());
+      return;
+    }
+    if d.get("unavailable_reason").is_some() {
+      out.paywall = true;
+    }
+    if let Some(patches) = d.get("patch_op").and_then(|v| v.as_array()) {
+      for p in patches {
+        let Some(pv) = p.get("patch_value").and_then(|v| v.as_object()) else {
+          continue;
+        };
+        if let Some(cbs) = pv.get("content_block").and_then(|v| v.as_array()) {
+          for cb in cbs {
+            if cb.get("block_type").and_then(|v| v.as_i64()) == Some(10000) {
+              if let Some(t) = cb
+                .get("content")
+                .and_then(|c| c.get("text_block"))
+                .and_then(|tb| tb.get("text"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+              {
+                texts.push(t.to_string());
+              }
+            }
+          }
+        }
+        if let Some(t) = pv
+          .get("text_block")
+          .and_then(|tb| tb.get("text"))
+          .and_then(|v| v.as_str())
+          .filter(|s| !s.is_empty())
+        {
+          texts.push(t.to_string());
+        }
+      }
+    } else if let Some(msg_obj) = d.get("message") {
+      if msg_obj.get("user_type").and_then(|v| v.as_i64()) != Some(1) {
+        let mtxt = extract_text_from_message_obj(msg_obj);
+        if !mtxt.is_empty() {
+          texts.push(mtxt);
+        }
+      }
+    }
+    if ev_name == "CHUNK_DELTA" {
+      if let Some(t) = d
+        .get("text")
+        .or_else(|| d.get("delta"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+      {
+        texts.push(t.to_string());
+      }
+    }
+  };
+
+  for raw_line in raw.lines() {
+    let line = raw_line.trim_end_matches('\r');
+    if line.is_empty() {
+      flush_block(&cur_event, &cur_data_lines, &mut out, &mut texts, &mut acc);
+      cur_event.clear();
+      cur_data_lines.clear();
+    } else if let Some(ev) = line.strip_prefix("event:") {
+      cur_event = ev.trim().to_string();
+    } else if let Some(data) = line.strip_prefix("data:") {
+      cur_data_lines.push(data.trim_start().to_string());
+    }
+  }
+  flush_block(&cur_event, &cur_data_lines, &mut out, &mut texts, &mut acc);
+
+  if out.conversation_id.is_empty() {
+    if let Some(ref cid) = acc.conversation_id {
+      out.conversation_id = cid.clone();
+    }
+  }
+  let joined = texts.join("");
+  let acc_text = acc.combined_text();
+  out.agent_text = if joined.trim().chars().count() >= acc_text.trim().chars().count() {
+    joined.trim().to_string()
+  } else {
+    acc_text.trim().to_string()
+  };
+  out.media = acc.media;
+  if is_doubao_paywall_text(&out.agent_text) {
+    out.paywall = true;
+  }
+  out
+}
+
+#[derive(Debug, Clone)]
+struct DoubaoExtractedVideo {
+  video_url: String,
+  vid: String,
+  width: u32,
+  height: u32,
+}
+
+fn extract_doubao_web_video_from_blocks(blocks: &[Value]) -> Option<DoubaoExtractedVideo> {
+  for b in blocks {
+    if b.get("block_type").and_then(|v| v.as_i64()) != Some(2074) {
+      continue;
+    }
+    let card_val: Value = match b.get("content") {
+      Some(Value::String(s)) => serde_json::from_str(s).unwrap_or(Value::Null),
+      Some(v) => v.clone(),
+      None => Value::Null,
+    };
+    let creations = card_val
+      .get("creations")
+      .or_else(|| card_val.get("creation_block").and_then(|c| c.get("creations")))
+      .and_then(|v| v.as_array());
+    let Some(creations) = creations else {
+      continue;
+    };
+    for cr in creations {
+      let Some(v) = cr.get("video").and_then(|x| x.as_object()) else {
+        continue;
+      };
+      let vid = first_nonempty_str(v, &["vid", "video_id", "id"])
+        .unwrap_or("")
+        .to_string();
+      let mut width = v.get("width").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+      let mut height = v.get("height").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+      let mut url = String::new();
+
+      if let Some(vm_raw) = v.get("video_model") {
+        let vm_val: Value = match vm_raw {
+          Value::String(s) => serde_json::from_str(s).unwrap_or(Value::Null),
+          other => other.clone(),
+        };
+        if let Some(vlist) = vm_val.get("video_list").and_then(|x| x.as_object()) {
+          for q in ["video_1", "video_2", "video_3"] {
+            if let Some(vi) = vlist.get(q).and_then(|x| x.as_object()) {
+              if let Some(raw_main) = vi.get("main_url").and_then(|x| x.as_str()) {
+                if let Some(decoded) = decode_possible_base64_http_url(raw_main) {
+                  url = decoded;
+                  if let Some(vw) = vi.get("vwidth").and_then(|x| x.as_u64()) {
+                    width = vw as u32;
+                  }
+                  if let Some(vh) = vi.get("vheight").and_then(|x| x.as_u64()) {
+                    height = vh as u32;
+                  }
+                  break;
+                }
+              }
+            }
+          }
+        }
+      }
+      if url.is_empty() {
+        for key in ["download_url", "main_url", "play_url", "video_url"] {
+          if let Some(raw_u) = v.get(key).and_then(|x| x.as_str()) {
+            if let Some(decoded) = decode_possible_base64_http_url(raw_u) {
+              url = decoded;
+              break;
+            }
+          }
+        }
+      }
+      if url.is_empty() {
+        if let Some(pi) = v.get("play_info") {
+          if let Some(decoded) = first_url_from_container(pi) {
+            url = decoded;
+          }
+        }
+      }
+      if !url.is_empty() {
+        return Some(DoubaoExtractedVideo {
+          video_url: url,
+          vid,
+          width,
+          height,
+        });
+      }
+    }
+  }
+  None
+}
+
+fn extract_doubao_web_video_from_messages(msgs: &[Value]) -> Option<DoubaoExtractedVideo> {
+  for m in msgs.iter().rev() {
+    if let Some(content_str) = m.get("content").and_then(|v| v.as_str()) {
+      if content_str.contains("2074") {
+        if let Ok(Value::Array(blocks)) = serde_json::from_str::<Value>(content_str) {
+          if let Some(vid) = extract_doubao_web_video_from_blocks(&blocks) {
+            return Some(vid);
+          }
+        }
+      }
+    }
+    if let Some(blocks) = m.get("content_block").and_then(|v| v.as_array()) {
+      if let Some(vid) = extract_doubao_web_video_from_blocks(blocks) {
+        return Some(vid);
+      }
+    }
+  }
+  None
+}
+
+fn parse_without_watermark_response(val: &Value) -> Option<String> {
+  let data = val.get("data")?.as_object()?;
+  if !data
+    .get("without_watermark")
+    .and_then(|v| v.as_bool())
+    .unwrap_or(false)
+  {
+    return None;
+  }
+  let dw = data.get("download_video")?.as_object()?;
+  for item in dw.values() {
+    if let Some(u) = item
+      .get("download_url")
+      .or_else(|| item.get("main_url"))
+      .or_else(|| item.get("url"))
+      .and_then(|v| v.as_str())
+      .map(str::trim)
+      .filter(|s| s.starts_with("https://") || s.starts_with("http://"))
+    {
+      return Some(u.to_string());
+    }
+  }
+  None
+}
+
+async fn fetch_doubao_without_watermark_url(
+  client: &reqwest::Client,
+  cookie_header: &str,
+  vid: &str,
+  conv_id: &str,
+) -> Option<String> {
+  let clean_vid = vid.trim();
+  if clean_vid.is_empty() {
+    return None;
+  }
+  let qs = build_doubao_web_query(cookie_header, DOUBAO_WEB_AID, &[("vid", clean_vid)]);
+  let url = format!("{XIAODOU_WEB_ORIGIN}/creativity/resource/get_without_watermark?{qs}");
+  let referer = if conv_id.trim().is_empty() {
+    format!("{XIAODOU_WEB_ORIGIN}/chat/")
+  } else {
+    format!("{XIAODOU_WEB_ORIGIN}/chat/{}", conv_id.trim())
+  };
+  let resp = client
+    .post(&url)
+    .headers(doubao_web_headers(cookie_header, "application/json", &referer))
+    .body("{}")
+    .send()
+    .await
+    .ok()?;
+  if !resp.status().is_success() {
+    return None;
+  }
+  let val: Value = resp.json().await.ok()?;
+  parse_without_watermark_response(&val)
+}
+
+fn slice_latest_doubao_turn_messages(msgs: &[Value]) -> &[Value] {
+  if let Some(last_user_idx) = msgs
+    .iter()
+    .rposition(|m| m.get("user_type").and_then(|v| v.as_i64()) == Some(1))
+  {
+    &msgs[last_user_idx + 1..]
+  } else {
+    msgs
+  }
+}
+
+async fn fetch_doubao_web_latest_messagelist(
+  client: &reqwest::Client,
+  cookie_header: &str,
+  conv_id: &str,
+  prefer_watermark_free: bool,
+) -> ProtocolOutcome<ProtocolReply> {
+  let clean_cid = conv_id.trim();
+  if clean_cid.is_empty() {
+    return ProtocolOutcome::FallbackWebView("缺少豆包会话 ID".to_string());
+  }
+  let body = json!({
+    "request_list": [{
+      "conversation_id": clean_cid,
+      "message_index": 0,
+      "count": 20
+    }]
+  });
+  let referer = format!("{XIAODOU_WEB_ORIGIN}/chat/{clean_cid}");
+  let mut parsed_val: Option<Value> = None;
+  let mut last_err = String::new();
+  for aid in [DOUBAO_WEB_SAMANTHA_AID, DOUBAO_WEB_AID] {
+    let qs = build_doubao_web_query(cookie_header, aid, &[]);
+    let url = format!("{XIAODOU_WEB_ORIGIN}/alice/conversation/latest_messagelist?{qs}");
+    match client
+      .post(&url)
+      .headers(doubao_web_headers(cookie_header, "application/json", &referer))
+      .json(&body)
+      .send()
+      .await
+    {
+      Ok(resp) => {
+        let status = resp.status().as_u16();
+        if status == 401 || status == 403 {
+          return ProtocolOutcome::NeedsAuth(format!("豆包网页登录已失效 (HTTP {status})"));
+        }
+        let text = resp.text().await.unwrap_or_default();
+        if let Ok(v) = serde_json::from_str::<Value>(&text) {
+          let code = v.get("code").and_then(|c| c.as_i64()).unwrap_or(0);
+          if matches!(code, 710012001 | 710012002) {
+            return ProtocolOutcome::NeedsAuth(format!("豆包登录态已失效 ({code})"));
+          }
+          let has_map = v
+            .get("data")
+            .and_then(|d| d.get("message_map"))
+            .and_then(|m| m.as_object())
+            .is_some_and(|m| !m.is_empty());
+          if has_map {
+            parsed_val = Some(v);
+            break;
+          }
+        }
+        last_err = format!("latest_messagelist(aid={aid}) HTTP {status}");
+      }
+      Err(e) => {
+        last_err = format!("latest_messagelist 请求失败: {}", crate::protocol_client::format_reqwest_error(&e));
+      }
+    }
+  }
+  let Some(val) = parsed_val else {
+    return ProtocolOutcome::FallbackWebView(if last_err.is_empty() {
+      "豆包会话消息拉取为空".to_string()
+    } else {
+      last_err
+    });
+  };
+
+  let mut msgs: Vec<Value> = Vec::new();
+  if let Some(map) = val
+    .get("data")
+    .and_then(|d| d.get("message_map"))
+    .and_then(|m| m.as_object())
+  {
+    for group in map.values() {
+      if let Some(arr) = group.as_array() {
+        msgs.extend(arr.iter().cloned());
+      }
+    }
+  }
+  msgs.sort_by_key(|m| {
+    (
+      m.get("index").and_then(|v| v.as_i64()).unwrap_or(0),
+      m.get("create_time").and_then(|v| v.as_i64()).unwrap_or(0),
+    )
+  });
+  let turn_msgs = slice_latest_doubao_turn_messages(&msgs);
+
+  let mut media: Vec<GroupMediaAttachment> = Vec::new();
+  if let Some(extracted) = extract_doubao_web_video_from_messages(turn_msgs) {
+    let mut final_url = extracted.video_url;
+    let mut clean_tag = false;
+    if prefer_watermark_free && !extracted.vid.is_empty() {
+      if let Some(clean_url) =
+        fetch_doubao_without_watermark_url(client, cookie_header, &extracted.vid, clean_cid).await
+      {
+        final_url = clean_url;
+        clean_tag = true;
+      }
+    }
+    let name = if !extracted.vid.is_empty() {
+      if clean_tag {
+        format!("doubao_{}_clean.mp4", extracted.vid)
+      } else {
+        format!("doubao_{}.mp4", extracted.vid)
+      }
+    } else {
+      "doubao_video.mp4".to_string()
+    };
+    media.push(GroupMediaAttachment {
+      kind: "video".to_string(),
+      url: final_url,
+      mime_type: Some("video/mp4".to_string()),
+      name: Some(name),
+      local_path: None,
+      text_preview: if extracted.width > 0 && extracted.height > 0 {
+        Some(format!("{}x{}", extracted.width, extracted.height))
+      } else {
+        None
+      },
+      size_bytes: None,
+      sync_blob_sha256: None,
+    });
+  }
+
+  let mut text = String::new();
+  for m in turn_msgs {
+    let utype = m.get("user_type").and_then(|v| v.as_i64());
+    if utype == Some(1) {
+      continue;
+    }
+    if let Some(content_str) = m.get("content").and_then(|v| v.as_str()) {
+      if let Ok(Value::Array(blocks)) = serde_json::from_str::<Value>(content_str) {
+        let btxt = extract_text_from_blocks(&blocks);
+        merge_distinct_text_segment(&mut text, &btxt);
+        if media.is_empty() {
+          collect_xiaodou_media_from_value(&Value::Array(blocks), &mut media, 0);
+        }
+      }
+    }
+    let mtxt = extract_text_from_message_obj(m);
+    merge_distinct_text_segment(&mut text, &mtxt);
+    if media.is_empty() {
+      collect_xiaodou_media_from_value(m, &mut media, 0);
+    }
+  }
+
+  ProtocolOutcome::Ok(ProtocolReply {
+    text: text.trim().to_string(),
+    media,
+    thread_url: Some(format!("{XIAODOU_WEB_ORIGIN}/chat/{clean_cid}")),
+  })
+}
+
+fn build_multipart_image_body(
+  boundary: &str,
+  filename: &str,
+  mime_type: &str,
+  bytes: &[u8],
+  ext: &str,
+) -> Vec<u8> {
+  let safe_name = filename.replace(['"', '\r', '\n'], "_");
+  let mut body = Vec::with_capacity(bytes.len() + 512);
+  body.extend_from_slice(
+    format!(
+      "--{boundary}\r\nContent-Disposition: form-data; name=\"data\"; filename=\"{safe_name}\"\r\nContent-Type: {mime_type}\r\n\r\n"
+    )
+    .as_bytes(),
+  );
+  body.extend_from_slice(bytes);
+  body.extend_from_slice(
+    format!(
+      "\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"file_type\"\r\n\r\n{ext}\r\n--{boundary}--\r\n"
+    )
+    .as_bytes(),
+  );
+  body
+}
+
+async fn upload_doubao_web_image(
+  client: &reqwest::Client,
+  cookie_header: &str,
+  att: &crate::protocol_client::DirectUploadAttachment,
+) -> Result<String, String> {
+  let bytes = xiaodou_attachment_bytes(att)?;
+  let ext = xiaodou_file_extension(att, XiaodouUploadKind::Image);
+  let mime = if att.mime_type.trim().starts_with("image/") {
+    att.mime_type.trim().to_string()
+  } else {
+    format!("image/{ext}")
+  };
+  let filename = if att.name.trim().is_empty() {
+    format!("image.{ext}")
+  } else {
+    att.name.trim().to_string()
+  };
+  let qs = build_doubao_web_query(cookie_header, DOUBAO_WEB_SAMANTHA_AID, &[]);
+  let upload_url = format!("{XIAODOU_WEB_ORIGIN}/samantha/pages/upload_image?{qs}");
+  let boundary = format!("----DiehaoBoundary{}", Uuid::new_v4().simple());
+  let body = build_multipart_image_body(&boundary, &filename, &mime, &bytes, &ext);
+
+  let mut headers = doubao_web_headers(cookie_header, "application/json", "https://www.doubao.com/chat");
+  if let Ok(ct) = HeaderValue::from_str(&format!("multipart/form-data; boundary={boundary}")) {
+    headers.insert(CONTENT_TYPE, ct);
+  }
+  let resp = client
+    .post(&upload_url)
+    .headers(headers)
+    .body(body)
+    .send()
+    .await
+    .map_err(|e| format!("豆包网页上传参考图失败: {}", crate::protocol_client::format_reqwest_error(&e)))?;
+  let status = resp.status().as_u16();
+  let text = resp.text().await.unwrap_or_default();
+  if status >= 400 {
+    return Err(format!("豆包网页上传参考图 HTTP {status}: {}", text.chars().take(180).collect::<String>()));
+  }
+  let val: Value = serde_json::from_str(&text)
+    .map_err(|_| format!("豆包网页上传参考图响应非 JSON: {}", text.chars().take(160).collect::<String>()))?;
+  if val.get("code").and_then(|v| v.as_i64()).unwrap_or(-1) != 0 {
+    return Err(format!("豆包网页上传参考图被拒绝: {}", text.chars().take(180).collect::<String>()));
+  }
+  let uri_short = val
+    .get("data")
+    .and_then(|d| d.get("uri"))
+    .and_then(|v| v.as_str())
+    .map(str::trim)
+    .filter(|s| !s.is_empty())
+    .ok_or_else(|| "豆包网页上传参考图缺少 uri".to_string())?
+    .to_string();
+
+  let file_url_ep = format!("{XIAODOU_WEB_ORIGIN}/alice/message/get_file_url?{qs}");
+  let resp2 = client
+    .post(&file_url_ep)
+    .headers(doubao_web_headers(cookie_header, "application/json", "https://www.doubao.com/chat"))
+    .json(&json!({
+      "uris": [uri_short],
+      "type": "image",
+      "format": ext,
+      "expire_second": 3600
+    }))
+    .send()
+    .await
+    .map_err(|e| format!("get_file_url 请求失败: {}", crate::protocol_client::format_reqwest_error(&e)))?;
+  if resp2.status().is_success() {
+    if let Ok(v2) = resp2.json::<Value>().await {
+      if let Some(full_uri) = v2
+        .get("data")
+        .and_then(|d| d.get("file_urls"))
+        .and_then(|f| f.as_array())
+        .and_then(|arr| arr.first())
+        .and_then(|item| item.get("uri"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+      {
+        return Ok(full_uri.to_string());
+      }
+    }
+  }
+  Ok(uri_short)
+}
+
+async fn snapshot_doubao_web_conversation_ids(
+  client: &reqwest::Client,
+  cookie_header: &str,
+) -> HashSet<String> {
+  let qs = build_doubao_web_query(cookie_header, DOUBAO_WEB_SAMANTHA_AID, &[]);
+  let url = format!("{XIAODOU_WEB_ORIGIN}/samantha/im/conversation/list?{qs}");
+  let Ok(resp) = client
+    .post(&url)
+    .headers(doubao_web_headers(cookie_header, "application/json", "https://www.doubao.com/chat/"))
+    .body("{}")
+    .send()
+    .await
+  else {
+    return HashSet::new();
+  };
+  let Ok(val) = resp.json::<Value>().await else {
+    return HashSet::new();
+  };
+  let mut ids = HashSet::new();
+  if let Some(list) = val
+    .get("data")
+    .and_then(|d| d.get("conversation_list").or_else(|| d.get("conversations")))
+    .and_then(|v| v.as_array())
+  {
+    for item in list {
+      if let Some(cid) = item
+        .get("conversation_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "0")
+      {
+        ids.insert(cid.to_string());
+      }
+    }
+  }
+  ids
+}
+
+fn parse_samantha_sse_meta(raw: &str) -> (String, String, bool, bool) {
+  let mut conv_id = String::new();
+  let mut agent_text = String::new();
+  let rate_limited = raw.contains("710022004") || raw.contains("710022002");
+  let needs_auth = raw.contains("710012001") || raw.contains("710012002");
+  for line in raw.lines() {
+    let trimmed = line.trim();
+    let Some(data_str) = trimmed.strip_prefix("data:").map(str::trim) else {
+      continue;
+    };
+    let Ok(outer) = serde_json::from_str::<Value>(data_str) else {
+      continue;
+    };
+    if outer.get("event_type").and_then(|v| v.as_i64()) != Some(2001) {
+      continue;
+    }
+    let Some(ed_str) = outer.get("event_data").and_then(|v| v.as_str()) else {
+      continue;
+    };
+    let Ok(ed) = serde_json::from_str::<Value>(ed_str) else {
+      continue;
+    };
+    if let Some(cid) = ed
+      .get("conversation_id")
+      .and_then(|v| v.as_str())
+      .map(str::trim)
+      .filter(|s| s.len() >= 15 && s.chars().all(|c| c.is_ascii_digit()))
+    {
+      conv_id = cid.to_string();
+    }
+    if let Some(tts) = ed.get("tts_content").and_then(|v| v.as_str()) {
+      agent_text.push_str(tts);
+    }
+  }
+  (conv_id, agent_text.trim().to_string(), rate_limited, needs_auth)
+}
+
+async fn post_doubao_web_completion_raw(
+  client: &reqwest::Client,
+  cookie_header: &str,
+  payload: &Value,
+) -> Result<(u16, String), String> {
+  let qs = build_doubao_web_query(cookie_header, DOUBAO_WEB_AID, &[]);
+  let url = format!("{XIAODOU_WEB_ORIGIN}/chat/completion?{qs}");
+  let resp = client
+    .post(&url)
+    .headers(doubao_web_headers(
+      cookie_header,
+      "text/event-stream",
+      "https://www.doubao.com/chat/",
+    ))
+    .json(payload)
+    .send()
+    .await
+    .map_err(|e| format!("豆包网页接口请求失败: {}", crate::protocol_client::format_reqwest_error(&e)))?;
+  let status = resp.status().as_u16();
+  let text = resp.text().await.unwrap_or_default();
+  Ok((status, text))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_doubao_web_chat(
+  proxy_url: Option<&url::Url>,
+  cookie_header: &str,
+  prompt: &str,
+  attachments: &[crate::protocol_client::DirectUploadAttachment],
+  bound_thread_url: Option<&str>,
+  gen_options: Option<&DirectGenerationOptions>,
+  progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+) -> ProtocolOutcome<ProtocolReply> {
+  let client = match build_protocol_http_client(proxy_url, 180) {
+    Ok(c) => c,
+    Err(e) => return ProtocolOutcome::FallbackWebView(e),
+  };
+  let bound_cid = bound_thread_url
+    .and_then(parse_xiaodou_conv_id_from_thread_url)
+    .unwrap_or_default();
+  let is_image = gen_options.is_some_and(DirectGenerationOptions::is_image_task);
+  let ratio = gen_options.and_then(DirectGenerationOptions::normalized_aspect_ratio);
+  let text_prompt = if is_image {
+    append_doubao_ratio_hint(prompt, ratio.as_deref())
+  } else {
+    prompt.trim().to_string()
+  };
+
+  let mut extra_blocks: Vec<Value> = Vec::new();
+  if !attachments.is_empty() {
+    let mut att_items = Vec::new();
+    for att in attachments {
+      if classify_xiaodou_upload_kind(att) == XiaodouUploadKind::Image {
+        if let Ok(uri) = upload_doubao_web_image(&client, cookie_header, att).await {
+          att_items.push(json!({
+            "type": 1,
+            "image": { "uri": uri }
+          }));
+        }
+      }
+    }
+    if !att_items.is_empty() {
+      extra_blocks.push(json!({
+        "block_type": 10052,
+        "content": { "attachment_block": { "attachments": att_items } },
+        "block_id": Uuid::new_v4().to_string(),
+        "parent_id": "",
+        "meta_info": [],
+        "append_fields": []
+      }));
+    }
+  }
+
+  let (msg_text, chat_ability) = if is_image {
+    let model = gen_options
+      .and_then(|o| o.video_model.as_deref())
+      .map(str::trim)
+      .filter(|s| !s.is_empty())
+      .unwrap_or("Seedream 5.0 Flash");
+    let inner = json!({
+      "ability_type": 1,
+      "ability_param": {
+        "model": model,
+        "ratio": ratio.as_deref().unwrap_or("auto"),
+        "input_box_content": {
+          "user_input_content": text_prompt,
+          "reply_message_format": "生成图片：%s"
+        }
+      }
+    });
+    (
+      format!("生成图片：{text_prompt}"),
+      json!({
+        "ability_type": 3,
+        "ability_param": inner.to_string(),
+      }),
+    )
+  } else {
+    (text_prompt.clone(), json!({}))
+  };
+
+  let payload = build_doubao_web_ability_payload(
+    &msg_text,
+    if is_image { "" } else { &bound_cid },
+    "",
+    chat_ability,
+    extra_blocks,
+  );
+  let qs = build_doubao_web_query(cookie_header, DOUBAO_WEB_AID, &[]);
+  let url = format!("{XIAODOU_WEB_ORIGIN}/chat/completion?{qs}");
+  let mut resp = match client
+    .post(&url)
+    .headers(doubao_web_headers(
+      cookie_header,
+      "text/event-stream",
+      "https://www.doubao.com/chat/",
+    ))
+    .json(&payload)
+    .send()
+    .await
+  {
+    Ok(r) => r,
+    Err(e) => {
+      return ProtocolOutcome::FallbackWebView(format!(
+        "豆包网页对话请求失败: {}",
+        crate::protocol_client::format_reqwest_error(&e)
+      ));
+    }
+  };
+  let status = resp.status().as_u16();
+  if status == 401 || status == 403 {
+    return ProtocolOutcome::NeedsAuth(format!("豆包网页登录已过期 (HTTP {status})"));
+  }
+  if status >= 400 {
+    let err_body = resp.text().await.unwrap_or_default();
+    if err_body.contains("710012001") {
+      return ProtocolOutcome::NeedsAuth("豆包登录态已失效 (710012001)".to_string());
+    }
+    return ProtocolOutcome::FallbackWebView(format!(
+      "豆包网页对话异常 (HTTP {status}): {}",
+      err_body.chars().take(180).collect::<String>()
+    ));
+  }
+
+  let mut acc = XiaodouSseAccumulator::new();
+  let mut line_buf = Vec::<u8>::new();
+  let mut cur_event = String::new();
+  let mut cur_data_lines = Vec::<String>::new();
+  let mut raw_full = String::new();
+  let flush_frame = |ev: &mut String,
+                     data_lines: &mut Vec<String>,
+                     acc: &mut XiaodouSseAccumulator,
+                     tx: &Option<tokio::sync::mpsc::UnboundedSender<String>>| {
+    if data_lines.is_empty() && ev.is_empty() {
+      return;
+    }
+    let data = data_lines.join("\n");
+    let changed = acc.push_event(ev, &data);
+    if changed {
+      if let Some(sender) = tx {
+        let cur = acc.combined_text();
+        if !cur.is_empty() {
+          let _ = sender.send(cur);
+        }
+      }
+    }
+    ev.clear();
+    data_lines.clear();
+  };
+
+  loop {
+    match resp.chunk().await {
+      Ok(Some(bytes)) => {
+        if raw_full.len() < 2 * 1024 * 1024 {
+          raw_full.push_str(&String::from_utf8_lossy(&bytes));
+        }
+        for &b in bytes.iter() {
+          if b == b'\n' {
+            if line_buf.last() == Some(&b'\r') {
+              line_buf.pop();
+            }
+            let line = String::from_utf8_lossy(&line_buf).to_string();
+            line_buf.clear();
+            if line.is_empty() {
+              flush_frame(&mut cur_event, &mut cur_data_lines, &mut acc, &progress_tx);
+            } else if let Some(rest) = line.strip_prefix("event:") {
+              cur_event = rest.trim().to_string();
+            } else if let Some(rest) = line.strip_prefix("data:") {
+              cur_data_lines.push(rest.trim_start().to_string());
+            }
+          } else if line_buf.len() < 4 * 1024 * 1024 {
+            line_buf.push(b);
+          } else {
+            line_buf.clear();
+          }
+        }
+        if acc.finished {
+          break;
+        }
+      }
+      Ok(None) => break,
+      Err(_) => break,
+    }
+  }
+  flush_frame(&mut cur_event, &mut cur_data_lines, &mut acc, &progress_tx);
+
+  let parsed = parse_doubao_web_ability_sse(&raw_full);
+  if parsed.needs_auth || matches!(acc.error_code, Some(710012001 | 710012002)) {
+    return ProtocolOutcome::NeedsAuth("豆包登录态已失效，请重新登录".to_string());
+  }
+  if parsed.rate_limited {
+    return ProtocolOutcome::FallbackWebView(
+      "请求触发豆包网关风控（710022004/710022002），请稍后重试或切换网络环境".to_string(),
+    );
+  }
+  let mut final_text = if parsed.agent_text.chars().count() > acc.combined_text().chars().count() {
+    parsed.agent_text
+  } else {
+    acc.combined_text()
+  };
+  let mut media = acc.media;
+  for m in parsed.media {
+    if !media.iter().any(|existing| existing.url == m.url) {
+      media.push(m);
+    }
+  }
+  let conv_id = if !parsed.conversation_id.is_empty() {
+    parsed.conversation_id
+  } else {
+    acc.conversation_id.unwrap_or(bound_cid)
+  };
+  // Reconcile against authoritative latest_messagelist when FULL_MSG_NOTIFY was omitted
+  // (prevents rare leading-token drop on Doubao Web SSE and captures async image outputs).
+  if !conv_id.is_empty() && (acc.full_text.trim().is_empty() || (is_image && media.is_empty())) {
+    tokio::time::sleep(Duration::from_millis(450)).await;
+    for attempt in 0..2usize {
+      if attempt > 0 {
+        tokio::time::sleep(Duration::from_millis(650)).await;
+      }
+      if let ProtocolOutcome::Ok(latest) =
+        fetch_doubao_web_latest_messagelist(&client, cookie_header, &conv_id, true).await
+      {
+        let latest_trimmed = latest.text.trim();
+        if !latest_trimmed.is_empty() {
+          if latest_trimmed.chars().count() > final_text.trim().chars().count() {
+            final_text = latest.text;
+          }
+          for m in latest.media {
+            if !media.iter().any(|existing| existing.url == m.url) {
+              media.push(m);
+            }
+          }
+          break;
+        }
+      }
+    }
+  }
+  if final_text.trim().is_empty() && media.is_empty() {
+    if let Some(err) = parsed.error_msg.or(acc.error_msg) {
+      return ProtocolOutcome::FallbackWebView(err);
+    }
+    return ProtocolOutcome::FallbackWebView("豆包网页接口未返回有效回复".to_string());
+  }
+  if (parsed.paywall || is_doubao_paywall_text(&final_text)) && media.is_empty() {
+    merge_distinct_text_segment(
+      &mut final_text,
+      "（当前豆包账号无所选模型的创作额度，可换用免费档或更换账号）",
+    );
+  }
+  let thread_url = if conv_id.is_empty() {
+    None
+  } else {
+    Some(format!("{XIAODOU_WEB_ORIGIN}/chat/{conv_id}"))
+  };
+  ProtocolOutcome::Ok(ProtocolReply {
+    text: final_text.trim().to_string(),
+    media,
+    thread_url,
+  })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_doubao_web_video(
+  proxy_url: Option<&url::Url>,
+  cookie_header: &str,
+  prompt: &str,
+  attachments: &[crate::protocol_client::DirectUploadAttachment],
+  options: &DirectGenerationOptions,
+  progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+  checkpoint: Option<crate::protocol_client::SubmissionCheckpoint<'_, bool>>,
+) -> ProtocolOutcome<ProtocolReply> {
+  let client = match build_protocol_http_client(proxy_url, 180) {
+    Ok(c) => c,
+    Err(e) => return ProtocolOutcome::FallbackWebView(e),
+  };
+  let (model_key, model_label) = normalize_doubao_video_model(options.video_model.as_deref());
+  let duration = options
+    .duration_secs
+    .filter(|d| (4..=15).contains(d))
+    .unwrap_or(5);
+  let ratio = options.normalized_aspect_ratio();
+  let prefer_watermark_free = options.watermark_free.unwrap_or(true);
+  let text_prompt = append_doubao_ratio_hint(prompt, ratio.as_deref());
+
+  if let Some(cp) = checkpoint {
+    if let Err(err) = cp(true).await {
+      return ProtocolOutcome::FallbackWebView(err);
+    }
+  }
+
+  let mut uploaded_image_keys: Vec<String> = Vec::new();
+  for att in attachments {
+    if classify_xiaodou_upload_kind(att) == XiaodouUploadKind::Image {
+      if let Some(ref tx) = progress_tx {
+        let _ = tx.send(format!("正在上传参考图 {} 到豆包…", att.name));
+      }
+      match upload_doubao_web_image(&client, cookie_header, att).await {
+        Ok(uri) => uploaded_image_keys.push(uri),
+        Err(err) => return ProtocolOutcome::FallbackWebView(err),
+      }
+    }
+  }
+
+  let mut conv_id = String::new();
+  let mut agent_reply = String::new();
+  let mut should_fallback_samantha = !uploaded_image_keys.is_empty();
+
+  // Path A: New unified /chat/completion endpoint with chat_ability(17) for text-to-video
+  if !should_fallback_samantha {
+    if let Some(ref tx) = progress_tx {
+      let _ = tx.send(format!(
+        "正在向豆包提交视频生成任务（{model_label}，{duration}s{}）…",
+        ratio.as_deref().map(|r| format!("，{r}")).unwrap_or_default()
+      ));
+    }
+    let ability_inner = json!({
+      "ratio": ratio.as_deref().unwrap_or("auto"),
+      "model": model_key,
+      "duration": duration,
+      "input_box_content": {
+        "user_input_content": text_prompt,
+        "reply_message_format": "生成视频：%s"
+      }
+    });
+    let msg_text = format!("生成视频：{text_prompt}，{duration}s");
+    let payload = build_doubao_web_ability_payload(
+      &msg_text,
+      "",
+      "",
+      json!({
+        "ability_type": 17,
+        "ability_param": ability_inner.to_string(),
+      }),
+      Vec::new(),
+    );
+    match post_doubao_web_completion_raw(&client, cookie_header, &payload).await {
+      Ok((status, raw)) => {
+        if status == 401 || status == 403 {
+          return ProtocolOutcome::NeedsAuth(format!("豆包网页登录已过期 (HTTP {status})"));
+        }
+        if status >= 400 {
+          should_fallback_samantha = true;
+        } else {
+          let ack = parse_doubao_web_ability_sse(&raw);
+          if ack.needs_auth {
+            return ProtocolOutcome::NeedsAuth("豆包登录态已失效，请重新登录".to_string());
+          }
+          if ack.rate_limited {
+            return ProtocolOutcome::FallbackWebView(format!(
+              "{}\n[风控] 豆包视频请求触发网关拦截（710022004/710022002），请稍后重试或切换网络。",
+              ack.agent_text
+            ));
+          }
+          conv_id = ack.conversation_id;
+          agent_reply = ack.agent_text;
+          if ack.paywall {
+            return ProtocolOutcome::Ok(ProtocolReply {
+              text: format!(
+                "{agent_reply}\n（当前豆包账号无「{model_label}」视频创作额度，请切换免费档如 seedance_v2.0_mini 或更换账号）"
+              ),
+              media: ack.media,
+              thread_url: if conv_id.is_empty() {
+                None
+              } else {
+                Some(format!("{XIAODOU_WEB_ORIGIN}/chat/{conv_id}"))
+              },
+            });
+          }
+          // Two-step confirmation card auto-advance
+          if !conv_id.is_empty() && is_doubao_video_confirm_card(&agent_reply) {
+            if let Some(ref tx) = progress_tx {
+              let _ = tx.send("收到豆包参数确认卡，正在自动发送「确认」启动渲染…".to_string());
+            }
+            let confirm_payload = build_doubao_web_ability_payload(
+              "确认",
+              &conv_id,
+              &ack.local_conversation_id,
+              json!({
+                "ability_type": 17,
+                "ability_param": ability_inner.to_string(),
+              }),
+              Vec::new(),
+            );
+            match post_doubao_web_completion_raw(&client, cookie_header, &confirm_payload).await {
+              Ok((st2, raw2)) if st2 < 400 => {
+                let ack2 = parse_doubao_web_ability_sse(&raw2);
+                if ack2.needs_auth {
+                  return ProtocolOutcome::NeedsAuth("豆包登录态已失效，请重新登录".to_string());
+                }
+                if ack2.rate_limited {
+                  return ProtocolOutcome::FallbackWebView(
+                    "豆包视频确认步骤触发网关风控（710022004/710022002），请稍后重试。".to_string(),
+                  );
+                }
+                if !ack2.agent_text.is_empty() {
+                  agent_reply = ack2.agent_text;
+                }
+                if ack2.paywall {
+                  return ProtocolOutcome::Ok(ProtocolReply {
+                    text: format!(
+                      "{agent_reply}\n（当前豆包账号无「{model_label}」视频创作额度，请切换免费档如 seedance_v2.0_mini 或更换账号）"
+                    ),
+                    media: ack2.media,
+                    thread_url: Some(format!("{XIAODOU_WEB_ORIGIN}/chat/{conv_id}")),
+                  });
+                }
+              }
+              Ok((st2, _)) => {
+                return ProtocolOutcome::FallbackWebView(format!(
+                  "豆包视频确认步骤返回 HTTP {st2}"
+                ));
+              }
+              Err(err2) => {
+                return ProtocolOutcome::FallbackWebView(format!("豆包视频确认步骤失败: {err2}"));
+              }
+            }
+          }
+          if conv_id.is_empty() && ack.error_msg.is_some() {
+            should_fallback_samantha = true;
+          }
+        }
+      }
+      Err(_) => {
+        should_fallback_samantha = true;
+      }
+    }
+  }
+
+  // Path B: Samantha agent channel (required for image-to-video & fallback)
+  if should_fallback_samantha {
+    if let Some(ref tx) = progress_tx {
+      let _ = tx.send(format!(
+        "正在通过豆包创作通道提交{}任务（{model_label}，{duration}s）…",
+        if uploaded_image_keys.is_empty() {
+          "文生视频"
+        } else {
+          "图生视频"
+        }
+      ));
+    }
+    let before_ids = snapshot_doubao_web_conversation_ids(&client, cookie_header).await;
+    let ratio_text = ratio
+      .as_deref()
+      .map(|r| format!("、比例 {r}"))
+      .unwrap_or_default();
+    let mut content_obj = serde_json::Map::new();
+    content_obj.insert(
+      "text".to_string(),
+      json!(format!(
+        "帮我生成一个视频：{text_prompt}\n参数：{model_label}，时长 {duration} 秒{ratio_text}。请直接开始生成，不要再向我确认参数。"
+      )),
+    );
+    content_obj.insert("video-model".to_string(), json!(model_key));
+    content_obj.insert("video-duration".to_string(), json!(duration.to_string()));
+    if let Some(ref r) = ratio {
+      content_obj.insert("video-ratio".to_string(), json!(r));
+    }
+    let att_json: Vec<Value> = uploaded_image_keys
+      .iter()
+      .map(|k| json!({ "type": "image", "key": k }))
+      .collect();
+    let samantha_body = json!({
+      "messages": [{
+        "content": Value::Object(content_obj).to_string(),
+        "content_type": 2020,
+        "attachments": att_json,
+        "references": [],
+        "skill": {
+          "skill_type": 17,
+          "skill_type_no_default": 17,
+          "skill_id": "17",
+          "skill_id_no_default": "17"
+        }
+      }],
+      "completion_option": {
+        "is_regen": false,
+        "with_suggest": true,
+        "need_create_conversation": true,
+        "launch_stage": 2,
+        "is_replace": false,
+        "is_delete": false,
+        "message_from": 0,
+        "use_deep_think": false,
+        "use_auto_cot": false,
+        "resend_for_regen": false,
+        "enable_commerce_credit": false,
+        "action_bar_skill_id": 17,
+        "memory_type": 0,
+        "is_ai_playground": false
+      },
+      "evaluate_option": { "web_ab_params": "" },
+      "local_conversation_id": Uuid::new_v4().to_string(),
+      "local_message_id": Uuid::new_v4().to_string()
+    });
+    let qs = build_doubao_web_query(cookie_header, DOUBAO_WEB_SAMANTHA_AID, &[]);
+    let url = format!("{XIAODOU_WEB_ORIGIN}/samantha/chat/completion?{qs}");
+    let resp = match client
+      .post(&url)
+      .headers(doubao_web_headers(
+        cookie_header,
+        "text/event-stream",
+        "https://www.doubao.com/chat/",
+      ))
+      .json(&samantha_body)
+      .send()
+      .await
+    {
+      Ok(r) => r,
+      Err(e) => {
+        return ProtocolOutcome::FallbackWebView(format!(
+          "豆包视频通道请求失败: {}",
+          crate::protocol_client::format_reqwest_error(&e)
+        ));
+      }
+    };
+    let status = resp.status().as_u16();
+    if status == 401 || status == 403 {
+      return ProtocolOutcome::NeedsAuth(format!("豆包网页登录已过期 (HTTP {status})"));
+    }
+    let raw = resp.text().await.unwrap_or_default();
+    if status >= 400 {
+      return ProtocolOutcome::FallbackWebView(format!(
+        "豆包视频通道 HTTP {status}: {}",
+        raw.chars().take(180).collect::<String>()
+      ));
+    }
+    let (s_cid, s_text, s_rl, s_auth) = parse_samantha_sse_meta(&raw);
+    if s_auth {
+      return ProtocolOutcome::NeedsAuth("豆包登录态已失效，请重新登录".to_string());
+    }
+    if s_rl {
+      return ProtocolOutcome::FallbackWebView(
+        "豆包视频请求触发网关风控（710022004/710022002），请稍后重试或切换网络。".to_string(),
+      );
+    }
+    conv_id = s_cid;
+    if !s_text.is_empty() {
+      agent_reply = s_text;
+    }
+    if is_doubao_paywall_text(&agent_reply) {
+      return ProtocolOutcome::Ok(ProtocolReply {
+        text: format!(
+          "{agent_reply}\n（当前豆包账号无该视频模型的创作额度，请切换免费档或更换账号）"
+        ),
+        media: Vec::new(),
+        thread_url: if conv_id.is_empty() {
+          None
+        } else {
+          Some(format!("{XIAODOU_WEB_ORIGIN}/chat/{conv_id}"))
+        },
+      });
+    }
+    if conv_id.is_empty() {
+      for _ in 0..3 {
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let after_ids = snapshot_doubao_web_conversation_ids(&client, cookie_header).await;
+        if let Some(new_cid) = after_ids.difference(&before_ids).next() {
+          conv_id = new_cid.clone();
+          break;
+        }
+      }
+    }
+  }
+
+  if conv_id.is_empty() {
+    let msg = if agent_reply.trim().is_empty() {
+      "豆包视频任务提交未返回有效会话 ID，请检查账号额度或稍后重试".to_string()
+    } else {
+      agent_reply
+    };
+    return ProtocolOutcome::Ok(ProtocolReply {
+      text: msg,
+      media: Vec::new(),
+      thread_url: None,
+    });
+  }
+
+  let thread_url = format!("{XIAODOU_WEB_ORIGIN}/chat/{conv_id}");
+  if let Some(ref tx) = progress_tx {
+    let _ = tx.send(format!(
+      "{}豆包视频任务已提交（会话 {conv_id}），正在轮询成片…",
+      if agent_reply.is_empty() {
+        String::new()
+      } else {
+        format!("{agent_reply}\n\n")
+      }
+    ));
+  }
+
+  // Poll latest_messagelist for rendered video card (block_type=2074)
+  for attempt in 1..=24usize {
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    match fetch_doubao_web_latest_messagelist(&client, cookie_header, &conv_id, prefer_watermark_free)
+      .await
+    {
+      ProtocolOutcome::Ok(reply) => {
+        if reply.media.iter().any(|m| m.kind == "video") {
+          let mut merged_text = agent_reply.clone();
+          merge_distinct_text_segment(&mut merged_text, &reply.text);
+          if merged_text.trim().is_empty() {
+            merged_text = format!("豆包视频已生成完成（{model_label}，{duration}s）。");
+          }
+          return ProtocolOutcome::Ok(ProtocolReply {
+            text: merged_text.trim().to_string(),
+            media: reply.media,
+            thread_url: Some(thread_url),
+          });
+        }
+        if is_doubao_paywall_text(&reply.text)
+          || reply.text.contains("视频生成失败")
+          || reply.text.contains("内容未通过")
+          || reply.text.contains("审核未通过")
+        {
+          return ProtocolOutcome::Ok(ProtocolReply {
+            text: reply.text,
+            media: reply.media,
+            thread_url: Some(thread_url),
+          });
+        }
+      }
+      ProtocolOutcome::NeedsAuth(msg) => return ProtocolOutcome::NeedsAuth(msg),
+      _ => {}
+    }
+    if attempt % 3 == 0 {
+      if let Some(ref tx) = progress_tx {
+        let _ = tx.send(format!(
+          "豆包视频渲染中，持续轮询成片（第 {attempt}/24 次，会话 {conv_id}）…"
+        ));
+      }
+    }
+  }
+
+  let pending_text = if agent_reply.trim().is_empty() {
+    format!("豆包视频仍在云端渲染中（会话 {conv_id}），可稍后调用 diehao_sync_task 或 diehao_get_task(sync_remote=true) 拉取成片。")
+  } else {
+    format!("{agent_reply}\n\n（视频仍在云端渲染中，可稍后调用 diehao_sync_task 或 diehao_get_task(sync_remote=true) 补拉成片）")
+  };
+  ProtocolOutcome::Ok(ProtocolReply {
+    text: pending_text,
+    media: Vec::new(),
+    thread_url: Some(thread_url),
   })
 }
 
@@ -4672,5 +6475,131 @@ mod tests {
     assert_eq!(atts[2]["file"]["uri"], "tos-cn/file1");
     assert_eq!(blocks[1]["block_type"], 10000);
     assert_eq!(blocks[1]["content"]["text_block"]["text"], "请分析附件");
+  }
+
+  #[test]
+  fn doubao_web_video_helpers_parse_sse_cards_and_watermark_free() {
+    assert_eq!(normalize_doubao_video_model(None), ("seedance_v2.0_mini", "Seedance 2.0 Mini"));
+    assert_eq!(
+      normalize_doubao_video_model(Some("seedance-2.0-fast")),
+      ("seedance_v2.0", "Seedance 2.0 Fast")
+    );
+    assert_eq!(
+      normalize_doubao_video_model(Some("seedance-2.5")),
+      ("seedance_v2.5", "Seedance 2.5")
+    );
+    assert_eq!(
+      append_doubao_ratio_hint("一只橘猫在窗台打哈欠", Some("16:9")),
+      "一只橘猫在窗台打哈欠，横屏 16:9"
+    );
+    assert_eq!(
+      append_doubao_ratio_hint("16:9 橘猫打哈欠", Some("16:9")),
+      "16:9 橘猫打哈欠"
+    );
+
+    let fp1 = derive_doubao_web_fingerprint("sessionid=abc123; sid_tt=x");
+    let fp2 = derive_doubao_web_fingerprint("sessionid=abc123; sid_tt=y");
+    let fp3 = derive_doubao_web_fingerprint("sessionid=other999");
+    assert_eq!(fp1, fp2);
+    assert_ne!(fp1.0, fp3.0);
+    assert_eq!(fp1.0.len(), 19);
+
+    let sse = concat!(
+      "event: SSE_ACK\n",
+      "data: {\"ack_client_meta\":{\"conversation_id\":\"38462665576450562\",\"local_conversation_id\":\"local_1\"}}\n\n",
+      "event: STREAM_CHUNK\n",
+      "data: {\"patch_op\":[{\"patch_value\":{\"content_block\":[{\"block_type\":10000,\"content\":{\"text_block\":{\"text\":\"请\"}}}]}}]}\n\n",
+      "event: CHUNK_DELTA\n",
+      "data: {\"text\":\"先确认以下参数：视频生成参数确认，确认后我再开始生成视频\"}\n\n",
+      "event: SSE_REPLY_END\n",
+      "data: {}\n\n"
+    );
+    let ack = parse_doubao_web_ability_sse(sse);
+    assert_eq!(ack.conversation_id, "38462665576450562");
+    assert_eq!(ack.local_conversation_id, "local_1");
+    assert!(ack.agent_text.contains("请先确认以下参数"));
+    assert!(is_doubao_video_confirm_card(&ack.agent_text));
+
+    use base64::Engine as _;
+    let b64_url = base64::engine::general_purpose::STANDARD
+      .encode("https://v26-default.365yg.com/video/tos/cn/orange_cat.mp4?lr=video_gen_watermark_dyn");
+    let video_model = json!({
+      "video_list": {
+        "video_1": {
+          "main_url": b64_url,
+          "vwidth": 1280,
+          "vheight": 720
+        }
+      }
+    });
+    let card = json!({
+      "creations": [{
+        "video": {
+          "vid": "v0200fg10000test",
+          "video_model": video_model.to_string(),
+          "download_url": "https://truncated.example.com/bad.mp4"
+        }
+      }]
+    });
+    let blocks = json!([{
+      "block_type": 2074,
+      "content": card.to_string()
+    }]);
+    let msgs = vec![json!({
+      "index": 2,
+      "user_type": 2,
+      "content": blocks.to_string()
+    })];
+    let extracted = extract_doubao_web_video_from_messages(&msgs).expect("video extracted");
+    assert_eq!(extracted.vid, "v0200fg10000test");
+    assert_eq!(extracted.width, 1280);
+    assert_eq!(extracted.height, 720);
+    assert!(extracted.video_url.contains("orange_cat.mp4"));
+
+    let clean_resp = json!({
+      "code": 0,
+      "data": {
+        "without_watermark": true,
+        "download_video": {
+          "v0200fg10000test": {
+            "download_url": "https://v26-default.365yg.com/video/tos/cn/clean.mp4?lr=unwatermarked"
+          }
+        }
+      }
+    });
+    assert_eq!(
+      parse_without_watermark_response(&clean_resp).as_deref(),
+      Some("https://v26-default.365yg.com/video/tos/cn/clean.mp4?lr=unwatermarked")
+    );
+
+    assert!(is_doubao_paywall_text(
+      "今日视频生成免费额度已用完。开通订阅畅享更多额度。"
+    ));
+    assert!(!is_doubao_paywall_text("你的视频已生成。"));
+    assert!(!is_doubao_paywall_text(
+      "本次使用 Seedance 2.0 Mini 生成，预计等待 2 分钟。视频生成好后，我会主动发送给你。本次生成将消耗视频生成额度。"
+    ));
+
+    let multi_turn = vec![
+      json!({ "index": 1, "user_type": 1, "content": "{\"text\":\"生成视频\"}" }),
+      json!({ "index": 2, "user_type": 2, "content": "{\"text\":\"今日视频生成免费额度已用完。\"}" }),
+      json!({ "index": 3, "user_type": 1, "content": "{\"text\":\"请原样回复：测试一二三四五\"}" }),
+      json!({ "index": 4, "user_type": 2, "content": "{\"text\":\"测试一二三四五\"}" }),
+    ];
+    let latest_turn = slice_latest_doubao_turn_messages(&multi_turn);
+    assert_eq!(latest_turn.len(), 1);
+    assert_eq!(latest_turn[0]["index"], 4);
+
+    let sse_notify_first = concat!(
+      "event: STREAM_MSG_NOTIFY\n",
+      "data: {\"meta\":{\"conversation_id\":\"38462665576450562\"},\"content\":{\"content_block\":[{\"block_id\":\"b0\",\"block_type\":10000,\"content\":{\"text_block\":{\"text\":\"甲乙\"}}}]}}\n\n",
+      "event: CHUNK_DELTA\n",
+      "data: {\"text\":\"丙丁戊己庚\"}\n\n",
+      "event: SSE_REPLY_END\n",
+      "data: {}\n\n"
+    );
+    let ack_notify = parse_doubao_web_ability_sse(sse_notify_first);
+    assert_eq!(ack_notify.conversation_id, "38462665576450562");
+    assert_eq!(ack_notify.agent_text, "甲乙丙丁戊己庚");
   }
 }

@@ -27,6 +27,98 @@ pub struct DirectUploadAttachment {
   pub extracted_text: Option<String>,
 }
 
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DirectGenerationOptions {
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub task_type: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub video_model: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub duration_secs: Option<u32>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub aspect_ratio: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub watermark_free: Option<bool>,
+}
+
+impl DirectGenerationOptions {
+  pub fn is_video_task(&self) -> bool {
+    self
+      .task_type
+      .as_deref()
+      .map(str::trim)
+      .is_some_and(|t| t.eq_ignore_ascii_case("video") || t.eq_ignore_ascii_case("video_gen"))
+  }
+
+  pub fn is_image_task(&self) -> bool {
+    self
+      .task_type
+      .as_deref()
+      .map(str::trim)
+      .is_some_and(|t| t.eq_ignore_ascii_case("image") || t.eq_ignore_ascii_case("image_gen"))
+  }
+
+  pub fn normalized_aspect_ratio(&self) -> Option<String> {
+    let raw = self.aspect_ratio.as_deref()?.trim();
+    if raw.is_empty() || raw.eq_ignore_ascii_case("auto") {
+      return None;
+    }
+    let normalized = raw.replace('：', ":").replace('x', ":").replace('X', ":");
+    match normalized.as_str() {
+      "16:9" | "9:16" | "1:1" | "3:4" | "4:3" | "21:9" => Some(normalized),
+      _ => Some(raw.to_string()),
+    }
+  }
+
+  pub fn expected_media_kind(&self) -> Option<&'static str> {
+    if self.is_video_task() {
+      Some("video")
+    } else if self.is_image_task() {
+      Some("image")
+    } else {
+      None
+    }
+  }
+
+  pub fn format_prompt_for_natural_video_provider(&self, prompt: &str) -> String {
+    let trimmed = prompt.trim();
+    if !self.is_video_task() && self.duration_secs.is_none() && self.normalized_aspect_ratio().is_none() {
+      return trimmed.to_string();
+    }
+    let mut hints = Vec::new();
+    if let Some(secs) = self.duration_secs.filter(|s| *s > 0) {
+      let s_zh = format!("{secs}秒");
+      let s_zh_sp = format!("{secs} 秒");
+      let s_en = format!("{secs}s");
+      if !trimmed.contains(&s_zh) && !trimmed.contains(&s_zh_sp) && !trimmed.to_ascii_lowercase().contains(&s_en) {
+        hints.push(format!("时长 {secs} 秒"));
+      }
+    }
+    if let Some(ratio) = self.normalized_aspect_ratio() {
+      if !trimmed.contains(&ratio) {
+        hints.push(format!("画幅比例 {ratio}"));
+      }
+    }
+    if let Some(model) = self.video_model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+      if !trimmed.to_ascii_lowercase().contains(&model.to_ascii_lowercase()) {
+        hints.push(format!("视频模型 {model}"));
+      }
+    }
+    let has_video_verb = trimmed.contains("视频") || trimmed.to_ascii_lowercase().contains("video");
+    let base = if self.is_video_task() && !has_video_verb {
+      format!("请生成一段视频：{trimmed}")
+    } else {
+      trimmed.to_string()
+    };
+    if hints.is_empty() {
+      base
+    } else {
+      format!("{base}\n（参数要求：{}）", hints.join("，"))
+    }
+  }
+}
+
 #[derive(Debug)]
 pub enum ProtocolOutcome<T> {
   Ok(T),
@@ -997,5 +1089,29 @@ mod tests {
     assert!(is_proxy_or_waf_html_error(403, "Cloudflare attention required"));
     assert!(!is_proxy_or_waf_html_error(401, r#"{"error":"unauthorized"}"#));
     assert!(!is_proxy_or_waf_html_error(403, r#"{"error":"session expired"}"#));
+  }
+
+  #[test]
+  fn direct_generation_options_normalize_and_enrich_video_prompts() {
+    let opts = DirectGenerationOptions {
+      task_type: Some("video".to_string()),
+      video_model: Some("seedance_v2.0_mini".to_string()),
+      duration_secs: Some(5),
+      aspect_ratio: Some("16：9".to_string()),
+      watermark_free: Some(true),
+    };
+    assert!(opts.is_video_task());
+    assert!(!opts.is_image_task());
+    assert_eq!(opts.normalized_aspect_ratio().as_deref(), Some("16:9"));
+    assert_eq!(opts.expected_media_kind(), Some("video"));
+
+    let enriched = opts.format_prompt_for_natural_video_provider("一只橘猫在窗台打哈欠");
+    assert!(enriched.starts_with("请生成一段视频：一只橘猫在窗台打哈欠"));
+    assert!(enriched.contains("时长 5 秒"));
+    assert!(enriched.contains("画幅比例 16:9"));
+
+    let already_specified = opts.format_prompt_for_natural_video_provider("生成5秒16:9视频：橘猫");
+    assert!(!already_specified.contains("时长 5 秒"));
+    assert!(!already_specified.contains("画幅比例 16:9"));
   }
 }
