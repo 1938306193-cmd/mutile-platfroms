@@ -40,6 +40,8 @@ pub struct DirectGenerationOptions {
   pub aspect_ratio: Option<String>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub watermark_free: Option<bool>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub wait_for_media: Option<bool>,
 }
 
 impl DirectGenerationOptions {
@@ -455,33 +457,149 @@ fn is_sensitive_param_key(key: &str) -> bool {
     || low.contains("password")
 }
 
+fn find_next_url_scheme_offset(rest: &str) -> Option<usize> {
+  let bytes = rest.as_bytes();
+  let mut i = 0usize;
+  while i < bytes.len() {
+    if bytes[i].is_ascii_alphabetic() {
+      let tail = &rest[i..];
+      let matched = [
+        "https://",
+        "http://",
+        "socks5h://",
+        "socks5://",
+        "wss://",
+        "ws://",
+      ]
+      .iter()
+      .any(|scheme| {
+        tail.len() >= scheme.len()
+          && tail.is_char_boundary(scheme.len())
+          && tail[..scheme.len()].eq_ignore_ascii_case(scheme)
+      });
+      if matched {
+        return Some(i);
+      }
+    }
+    i += 1;
+  }
+  None
+}
+
+fn is_url_stop_char(c: char) -> bool {
+  c.is_whitespace()
+    || matches!(
+      c,
+      '"' | '\''
+        | '`'
+        | '<'
+        | '>'
+        | '['
+        | ']'
+        | '{'
+        | '}'
+        | '，'
+        | '。'
+        | '；'
+        | '：'
+        | '！'
+        | '？'
+        | '、'
+        | '（'
+        | '）'
+        | '【'
+        | '】'
+        | '《'
+        | '》'
+        | '“'
+        | '”'
+        | '‘'
+        | '’'
+    )
+}
+
+fn scan_url_candidate_len(url_rest: &str) -> usize {
+  let mut open_parens = 0usize;
+  let mut raw_end = url_rest.len();
+  for (idx, c) in url_rest.char_indices() {
+    if is_url_stop_char(c) {
+      raw_end = idx;
+      break;
+    }
+    if c == '(' {
+      open_parens = open_parens.saturating_add(1);
+    } else if c == ')' {
+      if open_parens == 0 {
+        raw_end = idx;
+        break;
+      }
+      open_parens -= 1;
+    }
+  }
+  // Strip trailing sentence punctuation (e.g. `,`, `.`, `;`, `:`) while preserving
+  // internal punctuation such as commas inside URL paths/queries (`a,b?k=v`).
+  let mut end = raw_end;
+  while end > 0 {
+    let slice = &url_rest[..end];
+    if let Some(last_ch) = slice.chars().next_back() {
+      if matches!(last_ch, ',' | '.' | ';' | ':') {
+        end -= last_ch.len_utf8();
+        continue;
+      }
+    }
+    break;
+  }
+  end
+}
+
+fn redact_malformed_url_candidate(candidate: &str) -> String {
+  let without_frag = candidate.split('#').next().unwrap_or(candidate);
+  let (base, had_q) = match without_frag.split_once('?') {
+    Some((b, _)) => (b, true),
+    None => (without_frag, false),
+  };
+  let masked_base = if let Some((scheme, rest_after)) = base.split_once("://") {
+    let authority_end = rest_after.find('/').unwrap_or(rest_after.len());
+    let authority = &rest_after[..authority_end];
+    let path_part = &rest_after[authority_end..];
+    if let Some((_, host_part)) = authority.rsplit_once('@') {
+      format!("{scheme}://redacted@{host_part}{path_part}")
+    } else {
+      base.to_string()
+    }
+  } else {
+    base.to_string()
+  };
+  if had_q {
+    format!("{masked_base}?<redacted>")
+  } else {
+    masked_base
+  }
+}
+
 fn redact_urls_in_text(input: &str, strip_all_query: bool) -> String {
   let mut out = String::with_capacity(input.len());
   let mut cursor = 0usize;
   let bytes = input.as_bytes();
   while cursor < bytes.len() {
     let rest = &input[cursor..];
-    let next_http = rest.find("http://");
-    let next_https = rest.find("https://");
-    let next_socks = rest.find("socks5://");
-    let rel = [next_http, next_https, next_socks]
-      .into_iter()
-      .flatten()
-      .min();
-    let Some(offset) = rel else {
+    let Some(offset) = find_next_url_scheme_offset(rest) else {
       out.push_str(rest);
       break;
     };
     out.push_str(&rest[..offset]);
     let url_start = cursor + offset;
     let url_rest = &input[url_start..];
-    let url_len = url_rest
-      .find(|c: char| {
-        c.is_whitespace()
-          || !c.is_ascii()
-          || matches!(c, '"' | '\'' | '`' | '<' | '>' | ')' | ']' | '}' | ',')
-      })
-      .unwrap_or(url_rest.len());
+    let url_len = scan_url_candidate_len(url_rest);
+    if url_len == 0 {
+      if let Some(ch) = url_rest.chars().next() {
+        out.push(ch);
+        cursor = url_start + ch.len_utf8();
+      } else {
+        break;
+      }
+      continue;
+    }
     let candidate = &url_rest[..url_len];
     if let Ok(mut parsed) = url::Url::parse(candidate) {
       let has_cred = !parsed.username().is_empty() || parsed.password().is_some();
@@ -520,25 +638,7 @@ fn redact_urls_in_text(input: &str, strip_all_query: bool) -> String {
         out.push_str(parsed.as_str());
       }
     } else if strip_all_query {
-      // Malformed URL fallback: still strip credentials, query string, and fragment
-      let without_frag = candidate.split('#').next().unwrap_or(candidate);
-      let (base, had_q) = match without_frag.split_once('?') {
-        Some((b, _)) => (b, true),
-        None => (without_frag, false),
-      };
-      let masked_base = if let Some((scheme, rest_after)) = base.split_once("://") {
-        if let Some((_, host_part)) = rest_after.split_once('@') {
-          format!("{scheme}://redacted@{host_part}")
-        } else {
-          base.to_string()
-        }
-      } else {
-        base.to_string()
-      };
-      out.push_str(&masked_base);
-      if had_q {
-        out.push_str("?<redacted>");
-      }
+      out.push_str(&redact_malformed_url_candidate(candidate));
     } else {
       out.push_str(candidate);
     }
@@ -547,53 +647,63 @@ fn redact_urls_in_text(input: &str, strip_all_query: bool) -> String {
   out
 }
 
-fn redact_kv_secrets_in_text(input: &str) -> String {
-  let mut text = input.to_string();
-  // Redact "Bearer <token>"
-  loop {
-    let lower = text.to_ascii_lowercase();
-    let Some(pos) = lower.find("bearer ") else {
-      break;
-    };
-    let val_start = pos + 7;
-    let rest = &text[val_start..];
-    if rest.starts_with("<redacted>") {
-      // Advance past already redacted occurrence by searching remaining slice
-      let mut out = String::with_capacity(text.len());
-      let mut scan = 0usize;
-      let mut changed = false;
-      while scan < text.len() {
-        let sub_low = text[scan..].to_ascii_lowercase();
-        let Some(rel) = sub_low.find("bearer ") else {
-          out.push_str(&text[scan..]);
-          break;
-        };
-        let abs = scan + rel;
-        out.push_str(&text[scan..abs + 7]);
-        let after = &text[abs + 7..];
-        let tok_len = after
-          .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | ')' | '}'))
-          .unwrap_or(after.len());
-        let tok = &after[..tok_len];
-        if tok == "<redacted>" {
-          out.push_str(tok);
-        } else {
-          out.push_str("<redacted>");
-          changed = true;
+fn redact_bearer_tokens_in_text(input: &str) -> String {
+  let mut out = String::with_capacity(input.len());
+  let mut scan = 0usize;
+  let bytes = input.as_bytes();
+  while scan < bytes.len() {
+    let tail = &input[scan..];
+    if tail.len() >= 6
+      && tail.is_char_boundary(6)
+      && tail[..6].eq_ignore_ascii_case("bearer")
+    {
+      let prev_ok = scan == 0
+        || !input[..scan]
+          .chars()
+          .next_back()
+          .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+      if prev_ok {
+        let after_word = &tail[6..];
+        let mut sep_len = 0usize;
+        for (idx, c) in after_word.char_indices() {
+          if c.is_whitespace() || matches!(c, ':' | '=') {
+            sep_len = idx + c.len_utf8();
+          } else {
+            break;
+          }
         }
-        scan = abs + 7 + tok_len;
+        if sep_len > 0 {
+          out.push_str(&tail[..6 + sep_len]);
+          let tok_rest = &after_word[sep_len..];
+          let tok_len = tok_rest
+            .find(|c: char| {
+              c.is_whitespace()
+                || matches!(c, '"' | '\'' | ',' | ';' | ')' | '}' | ']')
+            })
+            .unwrap_or(tok_rest.len());
+          let tok = &tok_rest[..tok_len];
+          if tok.is_empty() || tok == "<redacted>" {
+            out.push_str(tok);
+          } else {
+            out.push_str("<redacted>");
+          }
+          scan += 6 + sep_len + tok_len;
+          continue;
+        }
       }
-      text = out;
-      if !changed {
-        break;
-      }
-      continue;
     }
-    let tok_len = rest
-      .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | ')' | '}'))
-      .unwrap_or(rest.len());
-    text.replace_range(val_start..val_start + tok_len, "<redacted>");
+    if let Some(ch) = tail.chars().next() {
+      out.push(ch);
+      scan += ch.len_utf8();
+    } else {
+      break;
+    }
   }
+  out
+}
+
+fn redact_kv_secrets_in_text(input: &str) -> String {
+  let mut text = redact_bearer_tokens_in_text(input);
 
   // Redact common key=value / "key":"value" / Header: value secret patterns
   for pat in [
@@ -613,6 +723,15 @@ fn redact_kv_secrets_in_text(input: &str) -> String {
     "refresh_token=",
     "x-amz-security-token=",
     "x-amz-signature=",
+    "auth=",
+    "sig=",
+    "sign=",
+    "token=",
+    "secret=",
+    "api_key=",
+    "apikey=",
+    "password=",
+    "passwd=",
     "cookie:",
     "set-cookie:",
     "authorization:",
@@ -628,11 +747,24 @@ fn redact_kv_secrets_in_text(input: &str) -> String {
         break;
       };
       let abs = scan + rel;
+      let prev_is_word = abs > 0
+        && text[..abs]
+          .chars()
+          .next_back()
+          .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+      if prev_is_word {
+        out.push_str(&text[scan..abs + 1]);
+        scan = abs + 1;
+        continue;
+      }
       let val_start = abs + pat.len();
       out.push_str(&text[scan..val_start]);
       let after = &text[val_start..];
       let ws_prefix_len = if pat.ends_with(':') {
-        after.len() - after.trim_start_matches([' ', '\t']).len()
+        after.len()
+          - after
+            .trim_start_matches(|c: char| c.is_whitespace() && !matches!(c, '\r' | '\n'))
+            .len()
       } else {
         0
       };
@@ -1495,6 +1627,7 @@ mod tests {
       duration_secs: Some(5),
       aspect_ratio: Some("16：9".to_string()),
       watermark_free: Some(true),
+      wait_for_media: None,
     };
     assert!(opts.is_video_task());
     assert!(!opts.is_image_task());
@@ -1525,6 +1658,7 @@ mod tests {
       duration_secs: None,
       aspect_ratio: Some("9:16".to_string()),
       watermark_free: None,
+      wait_for_media: None,
     };
     let enriched_img = img_opts.format_prompt_for_natural_video_provider("一只在樱花树下的白猫");
     assert!(enriched_img.starts_with("请生成一张图片："));

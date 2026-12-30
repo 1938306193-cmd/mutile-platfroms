@@ -9617,34 +9617,81 @@ fn extract_muse_user_entry_text(entry: &Value) -> String {
     .unwrap_or_default()
 }
 
-fn select_muse_history_turn_entries<'a>(
-  all_entries: &'a [&'a Value],
-  clean_hint: Option<&str>,
-) -> Option<Vec<&'a Value>> {
-  let hint_prefix: String = clean_hint
-    .map(|h| h.chars().take(48).collect())
-    .unwrap_or_default();
-
-  let mut chosen_user_idx: Option<usize> = None;
-  if !hint_prefix.is_empty() {
-    for (idx, entry) in all_entries.iter().enumerate().rev() {
-      if history_entry_role(entry) == "user" {
-        let user_txt = extract_muse_user_entry_text(entry);
-        let u_trim = user_txt.trim();
-        if !u_trim.is_empty()
-          && (u_trim.contains(&hint_prefix)
-            || (u_trim.chars().count() >= 6 && hint_prefix.contains(u_trim)))
-        {
-          chosen_user_idx = Some(idx);
-          break;
+fn extract_muse_entry_timestamp_ms(entry: &Value) -> Option<u64> {
+  let payload = entry.get("payload").unwrap_or(entry);
+  for src in [entry, payload] {
+    for key in ["created_at_ms", "timestamp_ms", "timestamp", "created_at", "create_time"] {
+      if let Some(v) = src.get(key) {
+        if let Some(n) = v.as_u64() {
+          if n > 0 {
+            return Some(if n < 10_000_000_000 { n * 1000 } else { n });
+          }
         }
       }
     }
   }
-  if chosen_user_idx.is_none() {
-    if !hint_prefix.is_empty() {
+  None
+}
+
+fn select_muse_history_turn_entries<'a>(
+  all_entries: &'a [&'a Value],
+  clean_hint: Option<&str>,
+  expected_user_node_id: Option<&str>,
+  task_created_at_ms: Option<u64>,
+) -> Option<Vec<&'a Value>> {
+  let chosen_user_idx: Option<usize>;
+  if let Some(node_id) = expected_user_node_id.map(str::trim).filter(|s| !s.is_empty()) {
+    let node_matches: Vec<usize> = all_entries
+      .iter()
+      .enumerate()
+      .filter(|(_, entry)| history_entry_role(entry) == "user" && muse_user_matches(entry, node_id))
+      .map(|(i, _)| i)
+      .collect();
+    if node_matches.len() == 1 {
+      chosen_user_idx = Some(node_matches[0]);
+    } else {
       return None;
     }
+  } else if let Some(hint) = clean_hint.map(str::trim).filter(|s| !s.is_empty()) {
+    let matching_indices: Vec<usize> = all_entries
+      .iter()
+      .enumerate()
+      .filter(|(_, entry)| {
+        if history_entry_role(entry) != "user" {
+          return false;
+        }
+        let user_txt = extract_muse_user_entry_text(entry);
+        let u_trim = user_txt.trim();
+        !u_trim.is_empty()
+          && (u_trim == hint
+            || (u_trim.chars().count() >= 6 && (u_trim.contains(hint) || hint.contains(u_trim))))
+      })
+      .map(|(i, _)| i)
+      .collect();
+    if matching_indices.is_empty() {
+      return None;
+    } else if matching_indices.len() == 1 {
+      chosen_user_idx = Some(matching_indices[0]);
+    } else if let Some(target_ms) = task_created_at_ms.filter(|t| *t > 0) {
+      // Duplicate identical prompts: ONLY disambiguate if timestamp uniquely pins one turn
+      let timed_matches: Vec<usize> = matching_indices
+        .into_iter()
+        .filter(|&idx| {
+          extract_muse_entry_timestamp_ms(all_entries[idx]).is_some_and(|ev_ms| {
+            ev_ms + 10_000 >= target_ms && ev_ms <= target_ms.saturating_add(120_000)
+          })
+        })
+        .collect();
+      if timed_matches.len() == 1 {
+        chosen_user_idx = Some(timed_matches[0]);
+      } else {
+        return None;
+      }
+    } else {
+      // Duplicate identical prompts with no unique anchor: refuse to guess and bleed turns!
+      return None;
+    }
+  } else {
     chosen_user_idx = all_entries
       .iter()
       .enumerate()
@@ -9678,6 +9725,8 @@ pub async fn fetch_latest_muse_history_reply(
   cookie_header: &str,
   session_id: Option<&str>,
   prompt_hint: Option<&str>,
+  expected_user_node_id: Option<&str>,
+  task_created_at_ms: Option<u64>,
 ) -> ProtocolOutcome<ProtocolReply> {
   if cookie_header.trim().is_empty() {
     return ProtocolOutcome::NeedsAuth("缺少 Muse 登录 Cookie".to_string());
@@ -9711,9 +9760,15 @@ pub async fn fetch_latest_muse_history_reply(
 
   let all_entries = muse_history_entries_sorted(&hist_val);
   let clean_hint = prompt_hint.map(str::trim).filter(|s| !s.is_empty());
-  let Some(turn_entries) = select_muse_history_turn_entries(&all_entries, clean_hint) else {
+  let Some(turn_entries) = select_muse_history_turn_entries(
+    &all_entries,
+    clean_hint,
+    expected_user_node_id,
+    task_created_at_ms,
+  ) else {
     return ProtocolOutcome::FallbackWebView(
-      "未在 Muse 会话历史中匹配到对应提示词轮次，已跳过跨轮补拉".to_string(),
+      "未能在 Muse 会话历史中唯一定位目标轮次（无匹配或存在重复提示词歧义），已跳过跨轮补拉"
+        .to_string(),
     );
   };
 
@@ -13126,20 +13181,39 @@ mod tests {
 
   #[test]
   fn select_muse_history_turn_entries_prevents_cross_turn_bleed_and_empty_user_match() {
-    let e_u1 = serde_json::json!({ "role": "user", "text": "生成第一段橘猫视频" });
+    let e_u1 = serde_json::json!({ "role": "user", "text": "生成第一段橘猫视频", "timestamp_ms": 1_700_000_000_000_u64 });
     let e_a1 = serde_json::json!({ "role": "assistant", "text": "第一段视频结果" });
     let e_u_empty = serde_json::json!({ "role": "user", "text": "" });
     let e_a_empty = serde_json::json!({ "role": "assistant", "text": "空提示回复" });
-    let e_u2 = serde_json::json!({ "role": "user", "text": "生成第二段雪景视频" });
+    let e_u2 = serde_json::json!({ "role": "user", "text": "生成第二段雪景视频", "timestamp_ms": 1_700_000_300_000_u64 });
     let e_a2 = serde_json::json!({ "role": "assistant", "text": "第二段视频结果" });
     let all = vec![&e_u1, &e_a1, &e_u_empty, &e_a_empty, &e_u2, &e_a2];
 
     // Matched turn 1 MUST stop before e_u_empty/e_u2 and NOT include e_a2
-    let t1 = select_muse_history_turn_entries(&all, Some("生成第一段橘猫视频")).unwrap();
+    let t1 = select_muse_history_turn_entries(&all, Some("生成第一段橘猫视频"), None, None).unwrap();
     assert_eq!(t1.len(), 1);
     assert_eq!(t1[0]["text"], "第一段视频结果");
 
     // Unmatched non-empty prompt_hint MUST return None (not match empty user or fallback to latest turn)
-    assert!(select_muse_history_turn_entries(&all, Some("完全不存在的第三段任务")).is_none());
+    assert!(select_muse_history_turn_entries(&all, Some("完全不存在的第三段任务"), None, None).is_none());
+
+    // Duplicate identical prompts in the same session MUST return None without unique disambiguation,
+    // preventing Turn 1 sync from stealing Turn 2's video!
+    let d_u1 = serde_json::json!({ "role": "user", "id": "node_1", "text": "一只橘猫在窗台晒太阳", "timestamp_ms": 1_700_000_000_000_u64 });
+    let d_a1 = serde_json::json!({ "role": "assistant", "text": "旧轮回复" });
+    let d_u2 = serde_json::json!({ "role": "user", "id": "node_2", "text": "一只橘猫在窗台晒太阳", "timestamp_ms": 1_700_000_500_000_u64 });
+    let d_a2 = serde_json::json!({ "role": "assistant", "text": "新轮视频成片" });
+    let dup_all = vec![&d_u1, &d_a1, &d_u2, &d_a2];
+    assert!(select_muse_history_turn_entries(&dup_all, Some("一只橘猫在窗台晒太阳"), None, None).is_none());
+    // Timestamp disambiguation pins Turn 1 specifically without stealing Turn 2
+    let pinned_t1 = select_muse_history_turn_entries(
+      &dup_all,
+      Some("一只橘猫在窗台晒太阳"),
+      None,
+      Some(1_700_000_001_000_u64),
+    )
+    .unwrap();
+    assert_eq!(pinned_t1.len(), 1);
+    assert_eq!(pinned_t1[0]["text"], "旧轮回复");
   }
 }

@@ -1161,12 +1161,22 @@ pub(crate) struct DirectTaskRemoteBinding {
   pub(crate) executed_account_alias: Option<String>,
   pub(crate) remote_thread_url: Option<String>,
   pub(crate) remote_conversation_id: Option<String>,
+  pub(crate) expected_media_kind: Option<String>,
   pub(crate) watermark_free: bool,
   pub(crate) is_media_task: bool,
   pub(crate) active: bool,
   pub(crate) cancelled: bool,
   pub(crate) submission_unknown: bool,
   pub(crate) topic_id: Option<String>,
+  pub(crate) created_at_ms: u64,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct CueMediaReservation {
+  pub(crate) reservation_id: String,
+  pub(crate) assistant_msg_id: Option<String>,
+  pub(crate) task_id: Option<String>,
+  pub(crate) expected_media_kind: Option<String>,
   pub(crate) created_at_ms: u64,
 }
 
@@ -1215,6 +1225,9 @@ pub struct SessionManager {
   direct_inflight_cancels:
     std::sync::Mutex<HashMap<(ProviderId, String, String), tokio::sync::oneshot::Sender<()>>>,
   pub(crate) direct_task_bindings: std::sync::Mutex<HashMap<String, DirectTaskRemoteBinding>>,
+  pub(crate) cue_active_media_reservations:
+    tokio::sync::Mutex<HashMap<String, CueMediaReservation>>,
+  pub(crate) cue_media_source_index: std::sync::Mutex<HashMap<String, String>>,
   cue_listeners: std::sync::Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>,
   pub(crate) cue_account_turn_locks: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
   pub(crate) cue_sync_locks: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
@@ -1404,6 +1417,8 @@ impl SessionManager {
       gemini_browser_pending: std::sync::Mutex::new(None),
       direct_inflight_cancels: std::sync::Mutex::new(HashMap::new()),
       direct_task_bindings: std::sync::Mutex::new(HashMap::new()),
+      cue_active_media_reservations: tokio::sync::Mutex::new(HashMap::new()),
+      cue_media_source_index: std::sync::Mutex::new(HashMap::new()),
       cue_listeners: std::sync::Mutex::new(HashMap::new()),
       cue_account_turn_locks: std::sync::Mutex::new(HashMap::new()),
       cue_sync_locks: std::sync::Mutex::new(HashMap::new()),

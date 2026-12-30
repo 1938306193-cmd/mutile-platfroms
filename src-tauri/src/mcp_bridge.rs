@@ -1335,11 +1335,25 @@ struct ValidatedDirectWaitParams {
 }
 
 fn validate_mcp_direct_wait_params(
+  tool_name: &str,
   args: &Value,
   video_only: bool,
   expected_media_kind: Option<&str>,
 ) -> Result<ValidatedDirectWaitParams, String> {
   let requested_wait_secs = parse_strict_u64_param(args, "wait_timeout_secs")?;
+  if let Some(secs) = requested_wait_secs {
+    if tool_name == "diehao_ask_account" {
+      if !(5..=600).contains(&secs) {
+        return Err(format!(
+          "参数 wait_timeout_secs 超出范围（5~600 秒），当前传入 {secs}"
+        ));
+      }
+    } else if secs != 0 && !(5..=600).contains(&secs) {
+      return Err(format!(
+        "参数 wait_timeout_secs 超出范围（必须为 0 或 5~600 秒），当前传入 {secs}"
+      ));
+    }
+  }
   let wait_for_media = parse_strict_bool_param(args, "wait_for_media")?
     .unwrap_or(video_only || expected_media_kind.is_some());
   let include_history = parse_strict_bool_param(args, "include_history")?
@@ -1352,9 +1366,13 @@ fn validate_mcp_direct_wait_params(
 }
 
 fn validate_mcp_group_wait_params(args: &Value) -> Result<u64, String> {
-  Ok(parse_strict_u64_param(args, "wait_timeout_secs")?
-    .unwrap_or(90)
-    .min(600))
+  let secs = parse_strict_u64_param(args, "wait_timeout_secs")?.unwrap_or(90);
+  if secs > 600 {
+    return Err(format!(
+      "参数 wait_timeout_secs 超出范围（0~600 秒），当前传入 {secs}"
+    ));
+  }
+  Ok(secs)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1459,25 +1477,14 @@ fn redact_mcp_json_value(val: &mut Value) {
   match val {
     Value::Object(map) => {
       for (k, v) in map.iter_mut() {
-        let skip_key = matches!(
-          k.as_str(),
-          "local_path"
-            | "task_id"
-            | "account_uuid"
-            | "group_id"
-            | "id"
-            | "message_id"
-            | "project_id"
-            | "provider_id"
-            | "kind"
-            | "phase"
-            | "status"
-            | "auth_state"
-            | "expected_media_kind"
-            | "mime_type"
-        );
-        if skip_key {
-          continue;
+        // Only exempt validated local file paths (never URLs) so every other field
+        // — including mime_type, kind, name, content, error, replies — is redacted.
+        if k.as_str() == "local_path" {
+          if let Value::String(s) = v {
+            if !s.contains("://") {
+              continue;
+            }
+          }
         }
         redact_mcp_json_value(v);
       }
@@ -1594,10 +1601,11 @@ fn parse_generation_options_from_mcp_args(
     duration_secs,
     aspect_ratio,
     watermark_free,
+    wait_for_media: None,
   }))
 }
 
-fn is_terminal_media_refusal(text: &str) -> bool {
+pub(crate) fn is_terminal_media_refusal(text: &str) -> bool {
   let trimmed = text.trim();
   if trimmed.is_empty() {
     return false;
@@ -1898,15 +1906,32 @@ fn prune_mcp_task_map(map: &mut HashMap<String, LocalMcpTaskRecord>, max_entries
   if map.len() <= max_entries {
     return;
   }
-  // Evict oldest COMPLETED tasks first; only touch active tasks if all entries are still active
-  let mut entries: Vec<(String, bool, u64)> = map
+  // ONLY evict completed tasks so active (>100) incomplete / media tasks remain
+  // queryable via diehao_get_task / diehao_sync_task.
+  let mut completed_entries: Vec<(String, u64)> = map
     .iter()
-    .map(|(k, v)| (k.clone(), v.completed, v.created_at_ms))
+    .filter(|(_, v)| v.completed)
+    .map(|(k, v)| (k.clone(), v.created_at_ms))
     .collect();
-  entries.sort_by_key(|(_, completed, ts)| (!*completed, *ts));
-  let drop_n = entries.len().saturating_sub(max_entries);
-  for (k, _, _) in entries.into_iter().take(drop_n) {
+  completed_entries.sort_by_key(|(_, ts)| *ts);
+  let drop_n = map.len().saturating_sub(max_entries);
+  for (k, _) in completed_entries.into_iter().take(drop_n) {
     map.remove(&k);
+  }
+  // Hard safety ceiling only if >2048 runaway non-media incomplete tasks accumulate;
+  // NEVER evict active media tasks.
+  const HARD_CEILING: usize = 2048;
+  if map.len() > HARD_CEILING {
+    let mut non_media_active: Vec<(String, u64)> = map
+      .iter()
+      .filter(|(_, v)| v.expected_media_kind.is_none())
+      .map(|(k, v)| (k.clone(), v.created_at_ms))
+      .collect();
+    non_media_active.sort_by_key(|(_, ts)| *ts);
+    let drop_hard = map.len().saturating_sub(HARD_CEILING);
+    for (k, _) in non_media_active.into_iter().take(drop_hard) {
+      map.remove(&k);
+    }
   }
 }
 
@@ -2287,49 +2312,34 @@ async fn execute_diehao_mcp_tool_inner(
       if exclude_key.is_some_and(|ex| ex.provider_id.as_str() == pid && ex.uuid == target_uuid) {
         return Err("不能递归调用当前正在执行内置大脑的账号".to_string());
       }
-      let gen_options = parse_generation_options_from_mcp_args(args, is_video_tool, Some(&pid))?;
+      let mut gen_options = parse_generation_options_from_mcp_args(args, is_video_tool, Some(&pid))?;
       let expected_media_kind = gen_options
         .as_ref()
         .and_then(crate::protocol_client::DirectGenerationOptions::expected_media_kind)
         .map(ToString::to_string);
-      // Validate ALL wait / bool parameters BEFORE submitting externally so invalid args
+      // Validate ALL wait / range / bool parameters BEFORE submitting externally so invalid args
       // NEVER trigger remote submission or consume quota!
-      let wait_params =
-        validate_mcp_direct_wait_params(args, video_only, expected_media_kind.as_deref())?;
+      let wait_params = validate_mcp_direct_wait_params(
+        tool_name,
+        args,
+        video_only,
+        expected_media_kind.as_deref(),
+      )?;
+      if let Some(ref mut opts) = gen_options {
+        opts.wait_for_media = Some(wait_params.wait_for_media);
+      }
       // Always enforce image magic validation when `video_only` is true (including
       // diehao_ask_account/diehao_start_task with task_type="video").
       let attachments = load_local_attachments_for_mcp(args, video_only).await?;
-      // P0-3 Cue session safety: Cue shares a single remote session per account; reject
-      // overlapping new turns while an earlier Cue async media task on the same account is still pending.
-      if pid == "cue" {
-        let active_cue_media_tasks: Vec<LocalMcpTaskRecord> = {
-          let guard = tasks.lock().await;
-          guard
-            .values()
-            .filter(|t| {
-              t.kind == "direct"
-                && t.provider_id == "cue"
-                && t.account_uuid == target_uuid
-                && t.expected_media_kind.is_some()
-                && !t.completed
-            })
-            .cloned()
-            .collect()
-        };
-        for pending_rec in active_cue_media_tasks {
-          let snap_pending = snapshot_task_result(app, mgr, &pending_rec).await;
-          let pending_done = snap_pending.get("done").and_then(|v| v.as_bool()).unwrap_or(false);
-          if pending_done {
-            mark_mcp_task_completed(tasks, &pending_rec.task_id, true).await;
-            mgr.mark_direct_task_inactive(&pending_rec.assistant_msg_id);
-          } else {
-            return Err(format!(
-              "当前 Cue 账号仍有正在等待异步成片的任务（task_id={}），为避免同一 Cue 会话延迟推片串任务，请先等待其完成后再提交新任务",
-              pending_rec.task_id
-            ));
-          }
-        }
-      }
+      // P0-3 Cue session safety: acquire shared atomic reservation in SessionManager BEFORE
+      // sending, covering concurrent HTTP MCP connections AND internal Brain Orchestration!
+      let cue_reservation_id = if pid == "cue" {
+        mgr
+          .try_acquire_cue_media_reservation(&target_uuid, expected_media_kind.as_deref())
+          .await?
+      } else {
+        None
+      };
       let prev_ids: std::collections::HashSet<String> = snap_before
         .cue_direct_chats
         .iter()
@@ -2343,7 +2353,7 @@ async fn execute_diehao_mcp_tool_inner(
         })
         .map(|c| c.messages.iter().map(|m| m.id.clone()).collect())
         .unwrap_or_default();
-      let snap_after = Box::pin(mgr.send_direct_message_with_generation_options(
+      let snap_after = match Box::pin(mgr.send_direct_message_with_generation_options(
         app,
         &pid,
         &target_uuid,
@@ -2352,7 +2362,16 @@ async fn execute_diehao_mcp_tool_inner(
         wait_params.include_history,
         gen_options,
       ))
-      .await?;
+      .await
+      {
+        Ok(s) => s,
+        Err(e) => {
+          if let Some(ref rid) = cue_reservation_id {
+            mgr.release_cue_media_reservation(&target_uuid, rid).await;
+          }
+          return Err(e);
+        }
+      };
       let chat_after = snap_after.cue_direct_chats.iter().find(|c| {
         c.provider_id
           .as_ref()
@@ -2370,7 +2389,7 @@ async fn execute_diehao_mcp_tool_inner(
             .map(|m| m.id.clone())
         })
         .unwrap_or_default();
-      let assistant_msg_id = chat_after
+      let assistant_msg_id = match chat_after
         .and_then(|c| {
           c.messages
             .iter()
@@ -2378,12 +2397,24 @@ async fn execute_diehao_mcp_tool_inner(
             .find(|m| m.role != "user" && !prev_ids.contains(&m.id))
             .or_else(|| c.messages.iter().rev().find(|m| m.role != "user"))
             .map(|m| m.id.clone())
-        })
-        .ok_or_else(|| "消息已提交但未找到回复消息记录".to_string())?;
+        }) {
+        Some(id) => id,
+        None => {
+          if let Some(ref rid) = cue_reservation_id {
+            mgr.release_cue_media_reservation(&target_uuid, rid).await;
+          }
+          return Err("消息已提交但未找到回复消息记录".to_string());
+        }
+      };
       let initial_remote_thread = mgr
         .get_direct_task_binding(&assistant_msg_id)
         .and_then(|b| b.remote_thread_url);
       let task_id = format!("mcp_{}", uuid::Uuid::new_v4().simple());
+      if let Some(ref rid) = cue_reservation_id {
+        mgr
+          .bind_cue_media_reservation(&target_uuid, rid, &assistant_msg_id, &task_id)
+          .await;
+      }
       let mut rec = LocalMcpTaskRecord {
         task_id: task_id.clone(),
         kind: "direct".to_string(),
@@ -2462,6 +2493,11 @@ async fn execute_diehao_mcp_tool_inner(
           if is_terminal || done {
             mark_mcp_task_completed(tasks, &rec.task_id, true).await;
             mgr.mark_direct_task_inactive(&rec.assistant_msg_id);
+            if rec.provider_id == "cue" {
+              mgr
+                .release_cue_media_reservation(&rec.account_uuid, &rec.assistant_msg_id)
+                .await;
+            }
           }
           if let (Some(err), Some(obj)) = (last_sync_err.as_ref(), cur.as_object_mut()) {
             obj.insert("sync_error".to_string(), json!(err));
@@ -2554,6 +2590,11 @@ async fn execute_diehao_mcp_tool_inner(
         mark_mcp_task_completed(tasks, &rec.task_id, true).await;
         if rec.kind == "direct" {
           mgr.mark_direct_task_inactive(&rec.assistant_msg_id);
+          if rec.provider_id == "cue" {
+            mgr
+              .release_cue_media_reservation(&rec.account_uuid, &rec.assistant_msg_id)
+              .await;
+          }
         }
       }
       if let (Some(err), Some(obj)) = (sync_error, out.as_object_mut()) {
@@ -2610,6 +2651,11 @@ async fn execute_diehao_mcp_tool_inner(
         mark_mcp_task_completed(tasks, &rec.task_id, true).await;
         if rec.kind == "direct" {
           mgr.mark_direct_task_inactive(&rec.assistant_msg_id);
+          if rec.provider_id == "cue" {
+            mgr
+              .release_cue_media_reservation(&rec.account_uuid, &rec.assistant_msg_id)
+              .await;
+          }
         }
       }
       if let Some(obj) = out.as_object_mut() {
@@ -3961,13 +4007,18 @@ done
     assert!(parse_generation_options_from_mcp_args(&json!({"aspect_ratio": "7:5"}), true, Some("xiaodou")).is_err());
     assert!(parse_generation_options_from_mcp_args(&json!({"video_model": "bad_model"}), true, Some("xiaodou")).is_err());
     assert!(parse_generation_options_from_mcp_args(&json!({"task_type": "audio"}), false, None).is_err());
-    // Pre-submission wait/bool parameter validation rejects bad types BEFORE sending
-    assert!(validate_mcp_direct_wait_params(&json!({"wait_timeout_secs": "bad"}), true, Some("video")).is_err());
-    assert!(validate_mcp_direct_wait_params(&json!({"wait_timeout_secs": 5.5}), true, Some("video")).is_err());
-    assert!(validate_mcp_direct_wait_params(&json!({"wait_for_media": "false"}), true, Some("video")).is_err());
-    assert!(validate_mcp_direct_wait_params(&json!({"include_history": 1}), false, None).is_err());
+    // Pre-submission wait/range/bool parameter validation rejects bad types & out-of-range values BEFORE sending
+    assert!(validate_mcp_direct_wait_params("diehao_ask_account", &json!({"wait_timeout_secs": "bad"}), true, Some("video")).is_err());
+    assert!(validate_mcp_direct_wait_params("diehao_ask_account", &json!({"wait_timeout_secs": 5.5}), true, Some("video")).is_err());
+    assert!(validate_mcp_direct_wait_params("diehao_ask_account", &json!({"wait_timeout_secs": 2}), false, None).is_err());
+    assert!(validate_mcp_direct_wait_params("diehao_ask_account", &json!({"wait_timeout_secs": 601}), false, None).is_err());
+    assert!(validate_mcp_direct_wait_params("diehao_generate_video", &json!({"wait_timeout_secs": 3}), true, Some("video")).is_err());
+    assert!(validate_mcp_direct_wait_params("diehao_generate_video", &json!({"wait_timeout_secs": 0}), true, Some("video")).is_ok());
+    assert!(validate_mcp_direct_wait_params("diehao_ask_account", &json!({"wait_for_media": "false"}), true, Some("video")).is_err());
+    assert!(validate_mcp_direct_wait_params("diehao_ask_account", &json!({"include_history": 1}), false, None).is_err());
     assert!(validate_mcp_group_wait_params(&json!({"wait_timeout_secs": "bad"})).is_err());
-    let wp = validate_mcp_direct_wait_params(&json!({"wait_for_media": false, "wait_timeout_secs": 30}), true, Some("video")).unwrap();
+    assert!(validate_mcp_group_wait_params(&json!({"wait_timeout_secs": 601})).is_err());
+    let wp = validate_mcp_direct_wait_params("diehao_ask_account", &json!({"wait_for_media": false, "wait_timeout_secs": 30}), true, Some("video")).unwrap();
     assert_eq!(wp.requested_wait_secs, Some(30));
     assert!(!wp.wait_for_media);
     assert_eq!(wp.include_history, Some(false));
@@ -4330,6 +4381,324 @@ done
     );
     assert!(!zh_redacted.contains("SECRET"));
     assert!(zh_redacted.ends_with("，请查看"));
+  }
+
+  #[tokio::test]
+  async fn round4_acceptance_concurrent_cue_gate_over100_tasks_redaction_and_real_cue_merge() {
+    // Gate #2: Concurrent double submission on the SAME Cue account + Brain/MCP cross-entry ->
+    // ONLY ONE acquires the reservation slot; second is rejected atomically!
+    let shared_reservations = std::sync::Arc::new(tokio::sync::Mutex::new(
+      HashMap::<String, crate::session_manager::CueMediaReservation>::new(),
+    ));
+    let r1_map = std::sync::Arc::clone(&shared_reservations);
+    let r2_map = std::sync::Arc::clone(&shared_reservations);
+    let (res_mcp, res_brain) = tokio::join!(
+      async move {
+        let mut g = r1_map.lock().await;
+        SessionManager::try_reserve_cue_slot_in_map(&mut g, "cue-acc-1", Some("video"), |_| false)
+      },
+      async move {
+        let mut g = r2_map.lock().await;
+        SessionManager::try_reserve_cue_slot_in_map(&mut g, "cue-acc-1", Some("video"), |_| false)
+      }
+    );
+    assert_eq!(
+      [res_mcp.is_ok(), res_brain.is_ok()].into_iter().filter(|x| *x).count(),
+      1,
+      "exactly one concurrent Cue media submission must acquire the slot"
+    );
+    // Normal Cue chat on the same account is also blocked while media reservation is active
+    {
+      let mut g = shared_reservations.lock().await;
+      assert!(
+        SessionManager::try_reserve_cue_slot_in_map(&mut g, "cue-acc-1", None, |_| false).is_err()
+      );
+      // Once marked terminal, the next submission atomically reclaims the slot
+      assert!(
+        SessionManager::try_reserve_cue_slot_in_map(&mut g, "cue-acc-1", Some("video"), |_| true)
+          .is_ok()
+      );
+    }
+
+    // Gate #3: >100 incomplete tasks in LocalMcpTaskMap -> active media tasks MUST stay queryable!
+    let mut task_map = HashMap::new();
+    for i in 0..125u64 {
+      let tid = format!("mcp_inc_{i}");
+      task_map.insert(
+        tid.clone(),
+        LocalMcpTaskRecord {
+          task_id: tid,
+          kind: "direct".to_string(),
+          provider_id: "cue".to_string(),
+          account_uuid: "u-cue".to_string(),
+          account_alias: "Cue1".to_string(),
+          group_id: String::new(),
+          user_msg_id: String::new(),
+          assistant_msg_id: format!("a_{i}"),
+          expected_media_kind: if i < 5 { Some("video".to_string()) } else { None },
+          prompt_hint: String::new(),
+          remote_thread_url: None,
+          created_at_ms: i,
+          completed: false,
+        },
+      );
+    }
+    prune_mcp_task_map(&mut task_map, 100);
+    assert_eq!(task_map.len(), 125, "incomplete tasks must NOT be evicted at 100 cap");
+    assert!(task_map.contains_key("mcp_inc_0"), "oldest active media task remains queryable");
+
+    // Gate #4: Synthetic redaction across uppercase schemes, Unicode paths, internal commas,
+    // weird Bearer separators, and recursive fields including mime_type & kind!
+    let mut synth = json!({
+      "local_path": "C:\\Users\\Demo\\media_cache\\safe.mp4",
+      "content": concat!(
+        "A: HTTPS://CDN.EXAMPLE.COM/v.mp4?sig=SYN_UPPER ",
+        "B: HTTP://user:pass@proxy.local:8080/p?k=SYN_HTTP ",
+        "C: Socks5://u:p@127.0.0.1:1080 ",
+        "D: https://example.com/视频/测试,片.mp4?x_tok=SYN_UNICODE，说明 ",
+        "E: [link](https://cdn.example.com/a(1),b.mp4?q=SYN_PAREN) ",
+        "F: Bearer\tSYN_BEARER_TAB ",
+        "G: BEARER   SYN_BEARER_SPACES ",
+        "H: Bearer:SYN_BEARER_COLON"
+      ),
+      "media": [{
+        "kind": "video https://leak.example.com/k?t=SYN_KIND",
+        "mime_type": "video/mp4; Bearer\tSYN_MIME",
+        "name": "clip.mp4?auth=SYN_NAME",
+        "local_path": "C:\\Users\\Demo\\media_cache\\safe.mp4"
+      }]
+    });
+    redact_mcp_json_value(&mut synth);
+    let dumped = synth.to_string();
+    for secret in [
+      "SYN_UPPER",
+      "SYN_HTTP",
+      "user:pass@",
+      "u:p@",
+      "SYN_UNICODE",
+      "SYN_PAREN",
+      "SYN_BEARER_TAB",
+      "SYN_BEARER_SPACES",
+      "SYN_BEARER_COLON",
+      "SYN_KIND",
+      "SYN_MIME",
+      "SYN_NAME",
+    ] {
+      assert!(!dumped.contains(secret), "synthetic secret leaked: {secret} in {dumped}");
+    }
+    assert!(synth["content"].as_str().unwrap().contains("，说明"));
+    assert_eq!(synth["local_path"], "C:\\Users\\Demo\\media_cache\\safe.mp4");
+
+    // Gate #6: Real production Cue merge (`apply_cue_remote_messages_to_chat`) & cache precheck
+    // (`partition_cue_attachments_with_cache`) covering cancel, topic switch, repeated image sync,
+    // regular-image preservation vs preview replacement, and real parse->merge->aggregate flow!
+    let tmp_dir = std::env::temp_dir().join(format!("diehao_r4_cue_{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    std::fs::write(tmp_dir.join("cached_img.png"), b"\x89PNG\r\n\x1a\n123456").unwrap();
+    std::fs::write(tmp_dir.join("cached_vid.mp4"), b"ftypisom12345678").unwrap();
+
+    // 6a: Repeated image sync after media_cache turned url into `data:` or cleared `""` -> 0 re-downloads!
+    let mut source_idx = HashMap::new();
+    source_idx.insert(
+      "cached_img.png".to_string(),
+      "https://cdn.manus.im/session/img1.png".to_string(),
+    );
+    let existing_img_cleared = vec![crate::storage::GroupMediaAttachment {
+      kind: "image".to_string(),
+      url: String::new(),
+      mime_type: Some("image/png".to_string()),
+      name: Some("img1.png".to_string()),
+      local_path: Some("cached_img.png".to_string()),
+      text_preview: None,
+      size_bytes: Some(14),
+      sync_blob_sha256: None,
+    }];
+    let incoming_atts = vec![(
+      "https://cdn.manus.im/session/img1.png?Policy=NEW_SIG".to_string(),
+      Some("image/png".to_string()),
+      Some("img1.png".to_string()),
+    )];
+    let (resolved_idx, missing_idx) = SessionManager::partition_cue_attachments_with_cache(
+      &incoming_atts,
+      Some(&existing_img_cleared),
+      &tmp_dir,
+      &source_idx,
+    );
+    assert!(missing_idx.is_empty(), "source_index hit must avoid re-downloading Cue image");
+    assert_eq!(resolved_idx[0].as_ref().unwrap().local_path.as_deref(), Some("cached_img.png"));
+    // Even after restart (empty source_idx), cleared/data URL matches by (kind, name) on disk!
+    let (_, missing_restart) = SessionManager::partition_cue_attachments_with_cache(
+      &incoming_atts,
+      Some(&existing_img_cleared),
+      &tmp_dir,
+      &HashMap::new(),
+    );
+    assert!(missing_restart.is_empty(), "post-restart name fallback must avoid re-downloading");
+
+    // 6b: Regular output image is preserved when video arrives; explicit preview image is replaced
+    let regular_img = vec![crate::storage::GroupMediaAttachment {
+      kind: "image".to_string(),
+      url: "https://cdn.manus.im/photo.png".to_string(),
+      mime_type: Some("image/png".to_string()),
+      name: Some("photo.png".to_string()),
+      local_path: Some("cached_img.png".to_string()),
+      text_preview: None,
+      size_bytes: Some(14),
+      sync_blob_sha256: None,
+    }];
+    let new_vid = vec![crate::storage::GroupMediaAttachment {
+      kind: "video".to_string(),
+      url: "https://cdn.manus.im/final.mp4".to_string(),
+      mime_type: Some("video/mp4".to_string()),
+      name: Some("final.mp4".to_string()),
+      local_path: Some("cached_vid.mp4".to_string()),
+      text_preview: None,
+      size_bytes: Some(16),
+      sync_blob_sha256: None,
+    }];
+    let (merged_keep_photo, _) = SessionManager::merge_cue_media_items(&regular_img, new_vid.clone(), &tmp_dir);
+    assert_eq!(merged_keep_photo.len(), 2, "non-preview regular image must NOT be dropped when video arrives");
+
+    // 6c: Real `apply_cue_remote_messages_to_chat`: cancel guard + topic switch guard + cross-turn attribution
+    let cue_key = crate::storage::AccountKey {
+      provider_id: crate::providers::ProviderId::cue(),
+      uuid: "u-cue".to_string(),
+    };
+    let mut chat = crate::storage::CueDirectChatRecord {
+      provider_id: None,
+      account_uuid: "u-cue".to_string(),
+      thread_url: Some("https://cue.im/chat/s1".to_string()),
+      last_remote_event_id: None,
+      active_topic_id: Some("topic-1".to_string()),
+      active_topic_title: Some("Topic 1".to_string()),
+      archived_topics: Vec::new(),
+      messages: vec![
+        crate::storage::GroupChatMessage {
+          id: "u-cancel".to_string(),
+          role: "user".to_string(),
+          sender: None,
+          sender_name: "我".to_string(),
+          content: "取消的任务".to_string(),
+          created_at_ms: 900,
+          status: GroupReplyStatus::Done,
+          targets: vec![cue_key.clone()],
+          error: None,
+          stage_label: None,
+          hop_depth: 0,
+          auto_routed_channel: None,
+          media: Vec::new(),
+          pending_approval: None,
+          remote_id: None,
+          note_actions: Vec::new(),
+          reply_to_id: None,
+          task: None,
+        },
+        crate::storage::GroupChatMessage {
+          id: "a-cancel".to_string(),
+          role: "assistant".to_string(),
+          sender: Some(cue_key.clone()),
+          sender_name: "Cue".to_string(),
+          content: String::new(),
+          created_at_ms: 901,
+          status: GroupReplyStatus::Error,
+          targets: Vec::new(),
+          error: Some("已手动停止生成".to_string()),
+          stage_label: None,
+          hop_depth: 0,
+          auto_routed_channel: None,
+          media: Vec::new(),
+          pending_approval: None,
+          remote_id: None,
+          note_actions: Vec::new(),
+          reply_to_id: None,
+          task: None,
+        },
+      ],
+    };
+    let cancelled_set: std::collections::HashSet<String> =
+      std::collections::HashSet::from(["a-cancel".to_string()]);
+    let late_msg = crate::protocol_cue::CueRemoteMessage {
+      id: "ev_late_after_cancel".to_string(),
+      role: "assistant".to_string(),
+      content: "迟到成片".to_string(),
+      created_at_ms: 950,
+      attachments: Vec::new(),
+      reply_to_id: None,
+    };
+    // Topic mismatch MUST abort merge completely
+    let (dirty_topic_mismatch, _, _) = SessionManager::apply_cue_remote_messages_to_chat(
+      &mut chat,
+      &cue_key,
+      "Cue",
+      false,
+      &tmp_dir,
+      false,
+      &Some("topic-OLD".to_string()),
+      Some("topic-OLD"),
+      None,
+      None,
+      None,
+      false,
+      vec![(late_msg.clone(), new_vid.clone())],
+      &cancelled_set,
+    );
+    assert!(!dirty_topic_mismatch, "topic switch must abort merge");
+
+    // Cancelled empty error message MUST NOT be recovered to Done!
+    let _ = SessionManager::apply_cue_remote_messages_to_chat(
+      &mut chat,
+      &cue_key,
+      "Cue",
+      false,
+      &tmp_dir,
+      false,
+      &Some("topic-1".to_string()),
+      Some("topic-1"),
+      None,
+      None,
+      None,
+      false,
+      vec![(late_msg, new_vid.clone())],
+      &cancelled_set,
+    );
+    let cancelled_msg = chat.messages.iter().find(|m| m.id == "a-cancel").unwrap();
+    assert_eq!(cancelled_msg.status, GroupReplyStatus::Error);
+    assert_eq!(cancelled_msg.error.as_deref(), Some("已手动停止生成"));
+    assert!(cancelled_msg.media.is_empty());
+
+    // Gate #7 (part 2): Concurrent stale sync merge inside write lock MUST NOT overwrite fresher video/text
+    let mut live_msg = crate::storage::GroupChatMessage {
+      id: "a-live".to_string(),
+      role: "assistant".to_string(),
+      sender: None,
+      sender_name: "Doubao".to_string(),
+      content: "豆包视频已生成完成（Seedance 2.0 Mini，5s）。".to_string(),
+      created_at_ms: 1000,
+      status: GroupReplyStatus::Done,
+      targets: Vec::new(),
+      error: None,
+      stage_label: None,
+      hop_depth: 0,
+      auto_routed_channel: None,
+      media: new_vid.clone(),
+      pending_approval: None,
+      remote_id: None,
+      note_actions: Vec::new(),
+      reply_to_id: None,
+      task: None,
+    };
+    let (stale_changed, stale_vid) = SessionManager::merge_sync_reply_into_message_locked(
+      &mut live_msg,
+      "正在轮询成片…",
+      Vec::new(),
+      &tmp_dir,
+    );
+    assert!(!stale_changed && !stale_vid, "stale placeholder sync must not overwrite final done message");
+    assert_eq!(live_msg.status, GroupReplyStatus::Done);
+    assert_eq!(live_msg.media.len(), 1);
+    assert_eq!(live_msg.media[0].local_path.as_deref(), Some("cached_vid.mp4"));
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
   }
 
   #[tokio::test]
