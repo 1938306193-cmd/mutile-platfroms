@@ -203,6 +203,9 @@ jobs:
           fi
       - name: Pack macOS DMG and update archive
         if: matrix.name == 'macOS'
+        env:
+          MACOS_SELF_SIGN_P12_B64: ${{ secrets.MACOS_SELF_SIGN_P12_B64 }}
+          MACOS_SELF_SIGN_PASSWORD: ${{ secrets.MACOS_SELF_SIGN_PASSWORD }}
         run: |
           macos_dir="src-tauri/target/universal-apple-darwin/release/bundle/macos"
           dmg_dir="src-tauri/target/universal-apple-darwin/release/bundle/dmg"
@@ -212,6 +215,29 @@ jobs:
             exit 1
           fi
           app_name=$(basename "$app_path")
+          if [ -n "${MACOS_SELF_SIGN_P12_B64:-}" ] && [ -n "${MACOS_SELF_SIGN_PASSWORD:-}" ]; then
+            umask 077
+            sign_p12="$RUNNER_TEMP/diehao-self-sign.p12"
+            sign_kc="$RUNNER_TEMP/diehao-self-sign.keychain-db"
+            sign_kc_pass=$(openssl rand -hex 16)
+            cleanup_sign() {
+              security delete-keychain "$sign_kc" >/dev/null 2>&1 || true
+              rm -f "$sign_p12"
+            }
+            trap cleanup_sign EXIT
+            printf '%s' "$MACOS_SELF_SIGN_P12_B64" | base64 --decode > "$sign_p12"
+            security create-keychain -p "$sign_kc_pass" "$sign_kc"
+            security set-keychain-settings -lut 21600 "$sign_kc"
+            security unlock-keychain -p "$sign_kc_pass" "$sign_kc"
+            security import "$sign_p12" -k "$sign_kc" -P "$MACOS_SELF_SIGN_PASSWORD" -A -T /usr/bin/codesign
+            security list-keychains -d user -s "$sign_kc" login.keychain-db
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$sign_kc_pass" "$sign_kc" >/dev/null
+            codesign --force --deep --sign "Diehao Code Signing" --keychain "$sign_kc" "$app_path"
+            codesign --verify --deep --strict --verbose=2 "$app_path"
+            codesign -dv -r - "$app_path" 2>&1 || true
+            cleanup_sign
+            trap - EXIT
+          fi
           COPYFILE_DISABLE=1 tar -czf "$macos_dir/account-manager-macos-universal.app.tar.gz" -C "$macos_dir" "$app_name"
 
           dmg_stage="$RUNNER_TEMP/dmg-stage"
@@ -360,6 +386,9 @@ jobs:
           fi
       - name: Pack macOS Community DMG and update archive
         if: matrix.name == 'macOS'
+        env:
+          MACOS_SELF_SIGN_P12_B64: ${{ secrets.MACOS_SELF_SIGN_P12_B64 }}
+          MACOS_SELF_SIGN_PASSWORD: ${{ secrets.MACOS_SELF_SIGN_PASSWORD }}
         run: |
           macos_dir="src-tauri/target/universal-apple-darwin/release/bundle/macos"
           dmg_dir="src-tauri/target/universal-apple-darwin/release/bundle/dmg"
@@ -369,6 +398,29 @@ jobs:
             exit 1
           fi
           app_name=$(basename "$app_path")
+          if [ -n "${MACOS_SELF_SIGN_P12_B64:-}" ] && [ -n "${MACOS_SELF_SIGN_PASSWORD:-}" ]; then
+            umask 077
+            sign_p12="$RUNNER_TEMP/diehao-self-sign.p12"
+            sign_kc="$RUNNER_TEMP/diehao-self-sign.keychain-db"
+            sign_kc_pass=$(openssl rand -hex 16)
+            cleanup_sign() {
+              security delete-keychain "$sign_kc" >/dev/null 2>&1 || true
+              rm -f "$sign_p12"
+            }
+            trap cleanup_sign EXIT
+            printf '%s' "$MACOS_SELF_SIGN_P12_B64" | base64 --decode > "$sign_p12"
+            security create-keychain -p "$sign_kc_pass" "$sign_kc"
+            security set-keychain-settings -lut 21600 "$sign_kc"
+            security unlock-keychain -p "$sign_kc_pass" "$sign_kc"
+            security import "$sign_p12" -k "$sign_kc" -P "$MACOS_SELF_SIGN_PASSWORD" -A -T /usr/bin/codesign
+            security list-keychains -d user -s "$sign_kc" login.keychain-db
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$sign_kc_pass" "$sign_kc" >/dev/null
+            codesign --force --deep --sign "Diehao Code Signing" --keychain "$sign_kc" "$app_path"
+            codesign --verify --deep --strict --verbose=2 "$app_path"
+            codesign -dv -r - "$app_path" 2>&1 || true
+            cleanup_sign
+            trap - EXIT
+          fi
           COPYFILE_DISABLE=1 tar -czf "$macos_dir/community-macos-universal.app.tar.gz" -C "$macos_dir" "$app_name"
 
           dmg_stage="$RUNNER_TEMP/dmg-stage-community"
