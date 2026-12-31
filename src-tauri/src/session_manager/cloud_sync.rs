@@ -6357,6 +6357,7 @@ impl SessionManager {
           locked.store.accounts.push(added);
         }
         locked.account_page_errors.remove(&key);
+        #[cfg(desktop)]
         locked.cookie_checked_at.remove(&key);
         let pdir = profiles_root.join(&key.uuid);
         if !item.cookies.is_empty() {
